@@ -43,7 +43,7 @@ def main() -> None:
         "Task 01",
         "/Project A/Hero/Task 01",
         step="animation",
-        step_source="manifest",
+        step_source="api",
     )
     base = WorkflowState(
         connection_form=ConnectionForm(
@@ -58,6 +58,7 @@ def main() -> None:
         entities_status=AsyncStatus.SUCCESS,
         entities=(entity,),
         tasks_status=AsyncStatus.SUCCESS,
+        step_status=AsyncStatus.SUCCESS,
         tasks=(task,),
         project=project,
         entity=entity,

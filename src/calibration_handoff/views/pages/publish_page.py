@@ -11,7 +11,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from calibration_handoff.models.domain import AsyncStatus
+from calibration_handoff.models.domain import AsyncStatus, SubmitType
 from calibration_handoff.models.workflow import WorkflowState
 from calibration_handoff.views.widgets.file_selection_card import FileSelectionCard
 from calibration_handoff.views.widgets.publish_options import PublishOptionsHost
@@ -145,11 +145,11 @@ class PublishPage(QWidget):
         options_header = QHBoxLayout()
         options_title = QLabel("Publish options")
         options_title.setObjectName("sectionTitle")
-        options_hint = QLabel("动态配置区")
-        options_hint.setObjectName("sectionSubtitle")
+        self.options_hint = QLabel("动态配置区")
+        self.options_hint.setObjectName("sectionSubtitle")
         options_header.addWidget(options_title)
         options_header.addStretch(1)
-        options_header.addWidget(options_hint)
+        options_header.addWidget(self.options_hint)
         root.addLayout(options_header)
         root.addSpacing(6)
         self.options_host = PublishOptionsHost()
@@ -255,6 +255,11 @@ class PublishPage(QWidget):
         self.previews_card.set_entries(state.previews)
         self.options_host.set_value(state.publish_options)
         self.options_host.set_step(state.task.step)
+        publish_options_enabled = state.submit_type is SubmitType.PUBLISH
+        self.options_host.setEnabled(publish_options_enabled)
+        self.options_hint.setText(
+            "动态配置区" if publish_options_enabled else "Daily 不适用"
+        )
 
         loading = state.submission_status is AsyncStatus.LOADING
         succeeded = state.submission_status is AsyncStatus.SUCCESS

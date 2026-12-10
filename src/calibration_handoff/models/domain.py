@@ -64,3 +64,15 @@ class ConnectResult:
 class UploadResult:
     remote_directory: str
     files: tuple[str, ...]
+    manifest_path: str = ""
+
+
+@dataclass(slots=True, frozen=True)
+class ManifestContext:
+    project: str
+    entity_name: str
+    task_step: str
+    task_name: str
+    comment: str
+    publish_options: dict[str, object]
+    asset_type: str = "asset"

@@ -1,15 +1,17 @@
 from __future__ import annotations
 
 import copy
+import logging
 from collections.abc import Callable, Iterable
 from dataclasses import replace
 from typing import Any
 
-from PySide6.QtCore import QObject, QRunnable, QThreadPool, Signal, Slot
+from PySide6.QtCore import QObject, QRunnable, QThreadPool, QTimer, Signal, Slot
 
 from calibration_handoff.models.domain import (
     AsyncStatus,
     ConnectionForm,
+    ManifestContext,
     PageKey,
     RemoteOption,
     SelectedEntry,
@@ -23,7 +25,9 @@ from calibration_handoff.models.workflow import (
     validate_content,
     validate_metadata,
 )
+from calibration_handoff.services.catalog_api import CatalogApiService
 from calibration_handoff.services.ftp_service import FtpService
+from calibration_handoff.services.settings_store import SavedSettings, SettingsStore
 
 
 class WorkerSignals(QObject):
@@ -62,15 +66,39 @@ def _merge_entries(
 class WorkflowController(QObject):
     state_changed = Signal(object)
 
-    def __init__(self, ftp_service: FtpService | None = None) -> None:
+    def __init__(
+        self,
+        ftp_service: FtpService | None = None,
+        catalog_api: CatalogApiService | None = None,
+        settings_store: SettingsStore | None = None,
+    ) -> None:
         super().__init__()
         self._ftp = ftp_service or FtpService()
-        self._state = WorkflowState()
+        self._catalog = catalog_api or CatalogApiService()
+        self._settings = settings_store or SettingsStore()
+        self._saved = self._settings.load()
+        self._state = WorkflowState(
+            connection_form=self._saved.connection_form,
+            comment=self._saved.comment,
+            publish_options=(
+                self._saved.publish_options
+                if self._saved.submit_type is SubmitType.PUBLISH
+                else {}
+            ),
+        )
         self._pool = QThreadPool(self)
         self._pool.setMaxThreadCount(3)
         self._workers: set[AsyncWorker] = set()
         self._entity_generation = 0
         self._task_generation = 0
+        self._step_generation = 0
+        self._restore_entity_name = ""
+        self._restore_task_name = ""
+        self._restore_submit_type: SubmitType | None = None
+        self._save_timer = QTimer(self)
+        self._save_timer.setSingleShot(True)
+        self._save_timer.setInterval(700)
+        self._save_timer.timeout.connect(self._save_settings)
         self.last_submission_dictionary: dict[str, Any] | None = None
 
     @property
@@ -123,6 +151,16 @@ class WorkflowController(QObject):
         self._publish()
         form = copy.copy(self._state.connection_form)
 
+        def connect_all() -> Any:
+            try:
+                catalog_result = self._catalog.connect(form)
+                self._ftp.connect(form)
+                return catalog_result
+            except Exception:
+                self._catalog.disconnect()
+                self._ftp.disconnect()
+                raise
+
         def connected(result: Any) -> None:
             self._state.connection_status = AsyncStatus.SUCCESS
             self._state.connection_confirmed = True
@@ -130,19 +168,20 @@ class WorkflowController(QObject):
             if not result.projects:
                 self._state.connection_status = AsyncStatus.ERROR
                 self._state.connection_error = (
-                    "已连接，但 FTP 根目录中没有可用的 Project 文件夹"
+                    "API 登录成功，但当前账号没有可用的 Project 权限"
                 )
                 self._publish()
                 return
             self._state.active_page = PageKey.METADATA
             self._publish()
+            self._start_saved_selection_restore()
 
         def failed(message: str) -> None:
             self._state.connection_status = AsyncStatus.ERROR
             self._state.connection_error = message
             self._publish()
 
-        self._run(lambda: self._ftp.connect(form), connected, failed)
+        self._run(connect_all, connected, failed)
 
     def set_project(self, project: RemoteOption | None) -> None:
         if project == self._state.project:
@@ -150,6 +189,7 @@ class WorkflowController(QObject):
         self._entity_generation += 1
         generation = self._entity_generation
         self._task_generation += 1
+        self._step_generation += 1
         self._state.project = project
         self._state.entity = None
         self._state.task = None
@@ -159,6 +199,8 @@ class WorkflowController(QObject):
         self._state.entities_error = ""
         self._state.tasks_error = ""
         self._state.tasks_status = AsyncStatus.IDLE
+        self._state.step_status = AsyncStatus.IDLE
+        self._state.step_error = ""
         self._state.entities_status = AsyncStatus.IDLE
         self._state.publish_options = {}
 
@@ -175,6 +217,18 @@ class WorkflowController(QObject):
             self._state.entities = tuple(options)
             self._state.entities_status = AsyncStatus.SUCCESS
             self._publish()
+            restore_name = self._restore_entity_name
+            self._restore_entity_name = ""
+            if restore_name:
+                entity = next(
+                    (item for item in self._state.entities if item.name == restore_name),
+                    None,
+                )
+                if entity is not None:
+                    self.set_entity(entity)
+                else:
+                    self._restore_task_name = ""
+                    self._restore_submit_type = None
 
         def failed(message: str) -> None:
             if generation != self._entity_generation:
@@ -183,19 +237,22 @@ class WorkflowController(QObject):
             self._state.entities_error = message
             self._publish()
 
-        self._run(lambda: self._ftp.list_entities(project.path), loaded, failed)
+        self._run(lambda: self._catalog.list_entities(project.name), loaded, failed)
 
     def set_entity(self, entity: RemoteOption | None) -> None:
         if entity == self._state.entity:
             return
         self._task_generation += 1
         generation = self._task_generation
+        self._step_generation += 1
         self._state.entity = entity
         self._state.task = None
         self._state.submit_type = None
         self._state.tasks = ()
         self._state.tasks_error = ""
         self._state.tasks_status = AsyncStatus.IDLE
+        self._state.step_status = AsyncStatus.IDLE
+        self._state.step_error = ""
         self._state.publish_options = {}
 
         project = self._state.project
@@ -212,6 +269,18 @@ class WorkflowController(QObject):
             self._state.tasks = tuple(options)
             self._state.tasks_status = AsyncStatus.SUCCESS
             self._publish()
+            restore_name = self._restore_task_name
+            self._restore_task_name = ""
+            if restore_name:
+                task = next(
+                    (item for item in self._state.tasks if item.name == restore_name),
+                    None,
+                )
+                if task is not None:
+                    self._restore_submit_type = self._saved.submit_type
+                    self.set_task(task)
+                else:
+                    self._restore_submit_type = None
 
         def failed(message: str) -> None:
             if generation != self._task_generation:
@@ -221,34 +290,90 @@ class WorkflowController(QObject):
             self._publish()
 
         self._run(
-            lambda: self._ftp.list_tasks(project.path, entity.path),
+            lambda: self._catalog.list_tasks(project.name, entity.name),
             loaded,
             failed,
         )
 
     def set_task(self, task: TaskOption | None) -> None:
-        self._state.task = task
+        restore_submit_type = self._restore_submit_type
+        self._restore_submit_type = None
+        self._step_generation += 1
+        generation = self._step_generation
+        self._state.task = (
+            replace(task, step="", step_source="api") if task is not None else None
+        )
+        self._state.step_status = (
+            AsyncStatus.LOADING if task is not None else AsyncStatus.IDLE
+        )
+        self._state.step_error = ""
         self._state.publish_options = {}
         self._state.submission_status = AsyncStatus.IDLE
         self._state.submission_error = ""
         self._state.result_directory = None
         self._publish()
 
+        project = self._state.project
+        entity = self._state.entity
+        if task is None or project is None or entity is None:
+            return
+
+        def loaded(step: Any) -> None:
+            if generation != self._step_generation:
+                return
+            if self._state.task is None or self._state.task.path != task.path:
+                return
+            self._state.task = replace(
+                self._state.task,
+                step=str(step),
+                step_source="api",
+            )
+            self._state.step_status = AsyncStatus.SUCCESS
+            if restore_submit_type is not None:
+                self._state.submit_type = restore_submit_type
+                self._state.publish_options = (
+                    copy.deepcopy(self._saved.publish_options)
+                    if restore_submit_type is SubmitType.PUBLISH
+                    else {}
+                )
+            self._publish()
+
+        def failed(message: str) -> None:
+            if generation != self._step_generation:
+                return
+            self._state.step_status = AsyncStatus.ERROR
+            self._state.step_error = message
+            self._publish()
+
+        self._run(
+            lambda: self._catalog.get_task_step(
+                project.name,
+                entity.name,
+                task.name,
+            ),
+            loaded,
+            failed,
+        )
+
     def set_submit_type(self, submit_type: SubmitType | None) -> None:
         self._state.submit_type = submit_type
+        if submit_type is SubmitType.DAILY:
+            self._state.publish_options = {}
         self._state.submission_status = AsyncStatus.IDLE
         self._state.submission_error = ""
         self._state.result_directory = None
         self._publish()
+        self._save_settings()
 
     def go_to_publish(self) -> None:
         error = validate_metadata(self._state)
         if error:
-            self._state.tasks_error = error
+            self._state.step_error = error
             self._publish()
             return
         self._state.active_page = PageKey.PUBLISH
         self._publish()
+        self._save_settings()
 
     def go_to_metadata(self) -> None:
         self._state.active_page = PageKey.METADATA
@@ -257,6 +382,7 @@ class WorkflowController(QObject):
     def set_comment(self, comment: str) -> None:
         self._state.comment = comment
         self._publish()
+        self._save_timer.start()
 
     def add_upload_files(self, entries: Iterable[SelectedEntry]) -> None:
         self._state.upload_files = _merge_entries(
@@ -288,6 +414,7 @@ class WorkflowController(QObject):
     def set_publish_options(self, options: dict[str, Any]) -> None:
         self._state.publish_options = copy.deepcopy(options)
         self._publish()
+        self._save_timer.start()
 
     def submit(self) -> None:
         validation_error = validate_content(self._state)
@@ -320,6 +447,7 @@ class WorkflowController(QObject):
             self._state.result_directory = result.remote_directory
             self._state.uploaded_file_count = len(result.files)
             self._publish()
+            self._save_settings()
 
         def failed(message: str) -> None:
             self._state.submission_status = AsyncStatus.ERROR
@@ -333,6 +461,14 @@ class WorkflowController(QObject):
                 dictionary["step"],
                 upload_files,
                 previews,
+                ManifestContext(
+                    project=dictionary["project"],
+                    entity_name=dictionary["entity"],
+                    task_step=dictionary["step"],
+                    task_name=dictionary["task_name"],
+                    comment=dictionary["comment"],
+                    publish_options=dict(dictionary["publish_options"]),
+                ),
             ),
             uploaded,
             failed,
@@ -341,13 +477,17 @@ class WorkflowController(QObject):
     def reset_session(self) -> None:
         self._entity_generation += 1
         self._task_generation += 1
+        self._step_generation += 1
+        self._catalog.disconnect()
         self._ftp.disconnect()
         self._state = WorkflowState()
         self.last_submission_dictionary = None
         self._publish()
 
     def shutdown(self) -> None:
+        self._save_settings()
         self._pool.waitForDone(5000)
+        self._catalog.disconnect()
         self._ftp.disconnect()
 
     def _reset_submission_result(self) -> None:
@@ -355,3 +495,43 @@ class WorkflowController(QObject):
         self._state.submission_error = ""
         self._state.result_directory = None
         self._state.uploaded_file_count = 0
+
+    def _start_saved_selection_restore(self) -> None:
+        saved = self._saved
+        if not saved.project:
+            return
+        project = next(
+            (item for item in self._state.projects if item.name == saved.project),
+            None,
+        )
+        if project is None:
+            return
+        self._restore_entity_name = saved.entity
+        self._restore_task_name = saved.task
+        self._restore_submit_type = saved.submit_type
+        self.set_project(project)
+
+    def _save_settings(self) -> None:
+        saved = SavedSettings(
+            connection_form=self._state.connection_form,
+            project=(
+                self._state.project.name if self._state.project else self._saved.project
+            ),
+            entity=(
+                self._state.entity.name if self._state.entity else self._saved.entity
+            ),
+            task=self._state.task.name if self._state.task else self._saved.task,
+            submit_type=self._state.submit_type or self._saved.submit_type,
+            comment=self._state.comment,
+            publish_options=(
+                copy.deepcopy(self._state.publish_options)
+                if self._state.submit_type is SubmitType.PUBLISH
+                else {}
+            ),
+        )
+        try:
+            self._settings.save(saved)
+        except OSError as exc:
+            logging.warning("Could not save settings to %s: %s", self._settings.path, exc)
+            return
+        self._saved = saved

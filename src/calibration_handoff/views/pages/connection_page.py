@@ -83,7 +83,7 @@ class ConnectionPage(QWidget):
         self.connect_button.clicked.connect(self._request_connect)
         panel_layout.addWidget(self.connect_button)
 
-        security_note = QLabel("⌁  当前使用标准 FTP 连接，请在公司网络或 VPN 内使用")
+        security_note = QLabel("i  自动优先使用加密 FTPS，请在公司网络或 VPN 内使用")
         security_note.setObjectName("mutedNote")
         security_note.setStyleSheet("margin-top: 13px;")
         panel_layout.addWidget(security_note)

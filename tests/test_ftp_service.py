@@ -12,6 +12,7 @@ from pyftpdlib.servers import FTPServer
 
 from calibration_handoff.models.domain import (
     ConnectionForm,
+    ManifestContext,
     SelectedEntry,
     SelectedEntryKind,
 )
@@ -93,14 +94,37 @@ def test_catalog_discovery_and_upload(
         previews=(
             SelectedEntry(str(preview), "preview.mp4", SelectedEntryKind.FILE),
         ),
+        manifest=ManifestContext(
+            project="Project A",
+            entity_name="Hero",
+            task_step="animation",
+            task_name="Task 01",
+            comment="Calibration upload",
+            publish_options={"ma_file": "asset.txt"},
+        ),
     )
 
     assert result.remote_directory == "/tester/Hero/animation"
-    assert len(result.files) == 3
+    assert len(result.files) == 4
+    assert result.manifest_path == "/tester/Hero/animation/Task 01_manifest.json"
     target = remote_root / "tester" / "Hero" / "animation"
     assert (target / "asset.txt").read_text(encoding="utf-8") == "asset"
     assert (target / "Textures" / "albedo.exr").read_bytes() == b"exr"
     assert (target / "preview.mp4").read_bytes() == b"preview"
+    manifest = json.loads(
+        (target / "Task 01_manifest.json").read_text(encoding="utf-8")
+    )
+    assert manifest == {
+        "upload_files": ["asset.txt", "Textures/albedo.exr"],
+        "publish_options": {"ma_file": "asset.txt"},
+        "previews": ["preview.mp4"],
+        "entity_name": "Hero",
+        "type": "asset",
+        "task_step": "animation",
+        "task_name": "Task 01",
+        "project": "Project A",
+        "comment": "Calibration upload",
+    }
     service.disconnect()
 
 
@@ -114,3 +138,42 @@ def test_rejects_non_video_preview(tmp_path: Path) -> None:
             (),
             (SelectedEntry(str(preview), preview.name, SelectedEntryKind.FILE),),
         )
+
+
+def test_daily_manifest_has_empty_upload_files_and_publish_options(
+    ftp_server: tuple[str, int, Path],
+    tmp_path: Path,
+) -> None:
+    host, port, remote_root = ftp_server
+    service = FtpService(timeout=5)
+    service.connect(
+        ConnectionForm(host=host, port=str(port), username="tester", password="secret")
+    )
+    preview = tmp_path / "daily.mp4"
+    preview.write_bytes(b"daily preview")
+
+    result = service.upload(
+        username="tester",
+        entity="Hero",
+        step="animation",
+        upload_files=(),
+        previews=(
+            SelectedEntry(str(preview), preview.name, SelectedEntryKind.FILE),
+        ),
+        manifest=ManifestContext(
+            project="Project A",
+            entity_name="Hero",
+            task_step="animation",
+            task_name="daily",
+            comment="Daily delivery",
+            publish_options={},
+        ),
+    )
+
+    manifest = json.loads(
+        (remote_root / result.manifest_path.lstrip("/")).read_text(encoding="utf-8")
+    )
+    assert manifest["upload_files"] == []
+    assert manifest["publish_options"] == {}
+    assert manifest["previews"] == ["daily.mp4"]
+    service.disconnect()

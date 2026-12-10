@@ -530,6 +530,15 @@ QFrame#optionsPlaceholder {
     background: #fafbfa;
 }
 
+QFrame#optionsPlaceholder:disabled {
+    border-color: #e6eae6;
+    background: #f4f6f3;
+}
+
+QFrame#optionsPlaceholder:disabled QLabel {
+    color: #9aa39d;
+}
+
 QLabel#optionsIcon {
     min-width: 35px;
     max-width: 35px;

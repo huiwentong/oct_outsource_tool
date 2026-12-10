@@ -237,7 +237,7 @@ class MainWindow(QMainWindow):
         )
         self.status_label.setProperty("status", status)
         self.status_label.setText(
-            "●  FTP 已连接" if connected else "●  等待连接"
+            "●  服务已连接" if connected else "●  等待连接"
         )
         repolish(self.status_label)
 

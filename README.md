@@ -5,22 +5,54 @@
 ## 功能
 
 - FTP 地址、端口、用户名、密码连接。
+- 自动优先使用显式 FTPS，并兼容服务器要求的 TLS 会话复用；普通 FTP 服务器会自动回退。
 - 按顺序选择 Project、Entity、Task name、Submit type。
-- 从 FTP 目录自动读取层级：`Project/Entity/Task`。
-- 通过任务目录内的 `_task.json` 或 `task.json` 识别 `step`。
+- 使用 FTP 地址的 `8001` 端口调用权限与任务 API。
+- 从 `/all_available_fields` 读取 Project 和 Entity。
+- 从 `/query_sg_tasks` 的 `task["content"]` 读取 Task name。
+- 选择 Task 后通过 `/query_sg_entity_task` 获取实际的 `step`。
 - 选择上传文件、上传文件夹和 MOV/MP4 Preview。
+- Submit type 为 `Daily` 时 Upload files 可以为空，Publish options 自动禁用；`Publish` 时 Upload files 必填。
 - 最终素材上传到 `/{用户名}/{entity}/{step}/`。
+- 全部素材上传完成后，在相同目录最后上传 `{task_name}_manifest.json`。
 - `Publish options` 为可按 `step` 注册独立组件的扩展容器。
+- 自动将最近填写的信息保存到程序根目录的 `calibration_handoff.ini`，下次启动自动填入。
 
-任务清单示例：
+## API 数据流
 
-```json
-{
-  "step": "animation"
-}
+API 基础地址由连接页的 FTP 地址自动生成：
+
+```text
+http://{FTP地址}:8001
 ```
 
-若任务目录没有清单，工具以任务目录名作为 `step`，界面会明确显示识别来源。
+连接时调用：
+
+1. `POST /auth/token`，请求体为 `{"vendor": 用户名, "passwd": 密码}`。
+2. `GET /all_available_fields`，使用响应头 `token` 鉴权。
+3. `GET /query_sg_tasks?project=...&entity=...`。
+4. `POST /query_sg_entity_task`，从返回列表第二项的 `task["step"]` 获取 Step。
+
+## 上次填写信息
+
+程序会在以下时机保存配置：
+
+- 进入上传页、提交完成或关闭程序时。
+- Comment 和 Publish options 修改后自动保存。
+- Submit type 修改后立即保存。
+
+下次启动时自动填入 FTP 信息和 Comment。连接成功后，程序会按保存的 Project、Entity、Task 顺序自动恢复，并恢复 Submit type 和 Publish options。FTP 密码使用当前 Windows 用户的 DPAPI 加密保存，INI 中不会出现明文密码。
+
+## Manifest
+
+上传完成后生成的 `{task_name}_manifest.json` 包含：
+
+- `upload_files`：普通素材相对目标目录的实际上传路径。
+- `previews`：Preview 相对目标目录的实际上传路径。
+- `publish_options`：Publish type 的配置；Daily 时为空对象。
+- `entity_name`、`type`、`task_step`、`task_name`、`project`、`comment`。
+
+文件夹上传会保留子目录结构，因此清单中的路径可能形如 `Textures/albedo.exr`。Daily 没有普通素材时，`upload_files` 为 `[]`。
 
 ## 开发运行
 
@@ -55,8 +87,8 @@ powershell -ExecutionPolicy Bypass -File .\scripts\build-exe.ps1
 ```text
 src/calibration_handoff/
   models/       纯工作流模型、校验和提交字典
-  services/     FTP 连接、目录发现、上传
+  services/     API、FTP 上传和 INI 配置持久化
   controllers/  模型与界面之间的异步协调
   views/        PySide6 页面和可复用组件
-tests/          模型与 FTP 集成测试
+tests/          模型、API、FTP、配置恢复和界面测试
 ```

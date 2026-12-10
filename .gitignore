@@ -10,3 +10,5 @@ screenshots/
 *.log
 .DS_Store
 Thumbs.db
+calibration_handoff.ini
+calibration_handoff.ini.tmp

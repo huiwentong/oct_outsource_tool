@@ -313,6 +313,7 @@ class MetadataPage(QWidget):
         error = (
             state.entities_error
             or state.tasks_error
+            or state.step_error
             or state.connection_error
         )
         self.error_notice.setVisible(bool(error))
@@ -321,19 +322,30 @@ class MetadataPage(QWidget):
         active = state.task is not None
         self.callout.setProperty("active", "true" if active else "false")
         repolish(self.callout)
-        self.step_value.setText(
-            state.task.step if state.task else "选择 Task 后自动识别"
-        )
+        if state.task is None:
+            step_text = "选择 Task 后自动识别"
+        elif state.step_status is AsyncStatus.LOADING:
+            step_text = "正在通过 API 识别…"
+        elif state.step_status is AsyncStatus.ERROR:
+            step_text = "Step 识别失败"
+        else:
+            step_text = state.task.step or "等待识别"
+        self.step_value.setText(step_text)
         self.source_badge.setVisible(active)
         if state.task:
-            self.source_badge.setText(
-                "来自任务清单"
-                if state.task.step_source == "manifest"
-                else "来自任务目录名"
-            )
+            if state.step_status is AsyncStatus.LOADING:
+                self.source_badge.setText("API 识别中")
+            elif state.step_status is AsyncStatus.ERROR:
+                self.source_badge.setText("识别失败")
+            else:
+                self.source_badge.setText("来自 API")
 
         complete = metadata_complete(state)
-        self.completion_hint.setText(
-            "任务信息已完整" if complete else "请完成全部 4 项必填信息"
-        )
+        if complete:
+            completion_text = "任务信息已完整"
+        elif state.task and state.step_status is AsyncStatus.LOADING:
+            completion_text = "正在识别 Step"
+        else:
+            completion_text = "请完成全部 4 项必填信息"
+        self.completion_hint.setText(completion_text)
         self.continue_button.setEnabled(complete)

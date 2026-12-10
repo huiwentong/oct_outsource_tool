@@ -31,7 +31,7 @@ def _complete_state() -> WorkflowState:
             "Task 01",
             "/Project A/Hero/Task 01",
             step="animation",
-            step_source="manifest",
+            step_source="api",
         ),
         submit_type=SubmitType.DAILY,
         comment="First calibration delivery",
@@ -76,6 +76,16 @@ def test_metadata_and_content_validation() -> None:
     state.comment = "ok"
     state.previews = ()
     assert validate_content(state) == "请至少选择一个 preview 文件"
+
+
+def test_daily_allows_empty_upload_files_but_publish_does_not() -> None:
+    state = _complete_state()
+    state.upload_files = ()
+    state.submit_type = SubmitType.DAILY
+    assert validate_content(state) is None
+
+    state.submit_type = SubmitType.PUBLISH
+    assert validate_content(state) == "请至少选择一个 upload file 或文件夹"
 
 
 def test_submission_dictionary_captures_all_fields() -> None:

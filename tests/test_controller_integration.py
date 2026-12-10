@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -14,6 +15,7 @@ from calibration_handoff.models.domain import (
     AsyncStatus,
     ConnectResult,
     ConnectionForm,
+    ManifestContext,
     PageKey,
     RemoteOption,
     SelectedEntry,
@@ -22,6 +24,7 @@ from calibration_handoff.models.domain import (
     TaskOption,
     UploadResult,
 )
+from calibration_handoff.services.settings_store import SavedSettings, SettingsStore
 
 
 class FakeFtpService:
@@ -29,24 +32,7 @@ class FakeFtpService:
         self.upload_arguments: tuple[Any, ...] | None = None
 
     def connect(self, form: ConnectionForm) -> ConnectResult:
-        return ConnectResult((RemoteOption("Project", "/Project"),), "/")
-
-    def list_entities(self, project_path: str) -> tuple[RemoteOption, ...]:
-        return (RemoteOption("Entity", f"{project_path}/Entity"),)
-
-    def list_tasks(
-        self,
-        project_path: str,
-        entity_path: str,
-    ) -> tuple[TaskOption, ...]:
-        return (
-            TaskOption(
-                "Task",
-                f"{entity_path}/Task",
-                step="lighting",
-                step_source="manifest",
-            ),
-        )
+        return ConnectResult((), "")
 
     def upload(
         self,
@@ -55,6 +41,7 @@ class FakeFtpService:
         step: str,
         upload_files: tuple[SelectedEntry, ...],
         previews: tuple[SelectedEntry, ...],
+        manifest: ManifestContext,
     ) -> UploadResult:
         self.upload_arguments = (
             username,
@@ -62,8 +49,42 @@ class FakeFtpService:
             step,
             upload_files,
             previews,
+            manifest,
         )
         return UploadResult(f"/{username}/{entity}/{step}", ("one", "two"))
+
+    def disconnect(self) -> None:
+        pass
+
+
+class FakeCatalogApi:
+    def connect(self, form: ConnectionForm) -> ConnectResult:
+        return ConnectResult((RemoteOption("Project", "Project"),), "")
+
+    def list_entities(self, project: str) -> tuple[RemoteOption, ...]:
+        return (RemoteOption("Entity", "Entity"),)
+
+    def list_tasks(
+        self,
+        project: str,
+        entity: str,
+    ) -> tuple[TaskOption, ...]:
+        return (
+            TaskOption(
+                "Task",
+                "Task",
+                step="",
+                step_source="api",
+            ),
+        )
+
+    def get_task_step(
+        self,
+        project: str,
+        entity: str,
+        task_name: str,
+    ) -> str:
+        return "lighting"
 
     def disconnect(self) -> None:
         pass
@@ -91,39 +112,43 @@ def _wait_for(
     assert predicate(), "workflow did not reach expected state"
 
 
-def test_controller_wires_the_entire_workflow() -> None:
+def test_controller_wires_the_entire_workflow(tmp_path: Path) -> None:
     app = QApplication.instance() or QApplication([])
     service = FakeFtpService()
-    controller = WorkflowController(service)
-
-    for field, value in (
-        ("host", "ftp.example.com"),
-        ("port", "21"),
-        ("username", "tester"),
-        ("password", "secret"),
-    ):
-        controller.set_connection_field(field, value)
+    settings_store = SettingsStore(tmp_path / "calibration_handoff.ini")
+    settings_store.save(
+        SavedSettings(
+            connection_form=ConnectionForm(
+                host="ftp.example.com",
+                port="21",
+                username="tester",
+                password="secret",
+            ),
+            project="Project",
+            entity="Entity",
+            task="Task",
+            submit_type=SubmitType.PUBLISH,
+            comment="Saved comment",
+            publish_options={"quality": "high"},
+        )
+    )
+    controller = WorkflowController(service, FakeCatalogApi(), settings_store)
+    assert controller.state.connection_form.host == "ftp.example.com"
+    assert controller.state.comment == "Saved comment"
 
     _wait_for(
         controller,
-        lambda: controller.state.active_page is PageKey.METADATA,
+        lambda: controller.state.step_status is AsyncStatus.SUCCESS,
         controller.connect_ftp,
     )
-    project = controller.state.projects[0]
-    _wait_for(
-        controller,
-        lambda: controller.state.entities_status is AsyncStatus.SUCCESS,
-        lambda: controller.set_project(project),
-    )
-    entity = controller.state.entities[0]
-    _wait_for(
-        controller,
-        lambda: controller.state.tasks_status is AsyncStatus.SUCCESS,
-        lambda: controller.set_entity(entity),
-    )
-    task = controller.state.tasks[0]
-    controller.set_task(task)
-    controller.set_submit_type(SubmitType.PUBLISH)
+    assert controller.state.active_page is PageKey.METADATA
+    assert controller.state.project is not None
+    assert controller.state.project.name == "Project"
+    assert controller.state.entity is not None
+    assert controller.state.entity.name == "Entity"
+    assert controller.state.task is not None
+    assert controller.state.task.name == "Task"
+    assert controller.state.submit_type is SubmitType.PUBLISH
     controller.go_to_publish()
     assert controller.state.active_page is PageKey.PUBLISH
 

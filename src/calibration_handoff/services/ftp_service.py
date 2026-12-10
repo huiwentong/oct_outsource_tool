@@ -4,6 +4,7 @@ import ftplib
 import io
 import json
 import posixpath
+import re
 import threading
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -13,6 +14,7 @@ from typing import Any
 from calibration_handoff.models.domain import (
     ConnectResult,
     ConnectionForm,
+    ManifestContext,
     RemoteOption,
     SelectedEntry,
     SelectedEntryKind,
@@ -35,10 +37,29 @@ class FtpServiceError(RuntimeError):
     pass
 
 
+class _SessionReusingFtpTls(ftplib.FTP_TLS):
+    """Explicit FTPS with TLS session reuse required by servers such as vsftpd."""
+
+    def ntransfercmd(
+        self,
+        cmd: str,
+        rest: int | None = None,
+    ) -> tuple[Any, int | None]:
+        conn, size = ftplib.FTP.ntransfercmd(self, cmd, rest)
+        if conn is not None and self._prot_p:
+            conn = self.context.wrap_socket(
+                conn,
+                server_hostname=self.host,
+                session=self.sock.session,
+            )
+        return conn, size
+
+
 @dataclass(slots=True, frozen=True)
 class PlannedUpload:
     local_path: Path
     relative_path: PurePosixPath
+    category: str
 
 
 def _safe_segment(value: str) -> bool:
@@ -90,15 +111,20 @@ def _manifest_step(raw: bytes) -> str | None:
     return value.strip() if isinstance(value, str) and value.strip() else None
 
 
-def _collect_directory(directory: Path, relative: PurePosixPath, result: list[PlannedUpload]) -> None:
+def _collect_directory(
+    directory: Path,
+    relative: PurePosixPath,
+    category: str,
+    result: list[PlannedUpload],
+) -> None:
     for child in sorted(directory.iterdir(), key=lambda item: item.name.lower()):
         if child.is_symlink():
             continue
         child_relative = relative / child.name
         if child.is_dir():
-            _collect_directory(child, child_relative, result)
+            _collect_directory(child, child_relative, category, result)
         elif child.is_file():
-            result.append(PlannedUpload(child, child_relative))
+            result.append(PlannedUpload(child, child_relative, category))
 
 
 def collect_local_uploads(
@@ -110,9 +136,16 @@ def collect_local_uploads(
     for entry in upload_files:
         source = Path(entry.path)
         if source.is_dir():
-            _collect_directory(source, PurePosixPath(entry.name), planned)
+            _collect_directory(
+                source,
+                PurePosixPath(entry.name),
+                "upload",
+                planned,
+            )
         elif source.is_file():
-            planned.append(PlannedUpload(source, PurePosixPath(entry.name)))
+            planned.append(
+                PlannedUpload(source, PurePosixPath(entry.name), "upload")
+            )
         else:
             raise FtpServiceError(f"无法读取上传路径：{entry.path}")
 
@@ -122,7 +155,9 @@ def collect_local_uploads(
             raise FtpServiceError(f"Preview 必须是一个文件：{entry.path}")
         if source.suffix.lower() not in {".mov", ".mp4"}:
             raise FtpServiceError(f"Preview 仅支持 MOV / MP4：{entry.name}")
-        planned.append(PlannedUpload(source, PurePosixPath(entry.name)))
+        planned.append(
+            PlannedUpload(source, PurePosixPath(entry.name), "preview")
+        )
 
     if not planned:
         raise FtpServiceError("没有可上传的文件")
@@ -149,6 +184,13 @@ def _avoid_collisions(planned: Iterable[PlannedUpload]) -> list[tuple[PlannedUpl
     return output
 
 
+def _manifest_filename(task_name: str) -> str:
+    safe_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", task_name).strip(" .")
+    if not safe_name:
+        safe_name = "task"
+    return f"{safe_name}_manifest.json"
+
+
 class FtpService:
     def __init__(self, timeout: float = 20.0) -> None:
         self._timeout = timeout
@@ -164,11 +206,9 @@ class FtpService:
     def connect(self, form: ConnectionForm) -> ConnectResult:
         with self._lock:
             self.disconnect()
-            ftp = ftplib.FTP(timeout=self._timeout)
+            ftp: ftplib.FTP
             try:
-                ftp.encoding = "utf-8"
-                ftp.connect(form.host.strip(), int(form.port))
-                ftp.login(form.username.strip(), form.password)
+                ftp = self._connect_encrypted(form)
                 ftp.set_pasv(True)
                 self._ftp = ftp
                 self._username = form.username.strip()
@@ -187,6 +227,35 @@ class FtpService:
                 self._ftp = None
                 self._username = ""
                 raise
+
+    def _connect_encrypted(self, form: ConnectionForm) -> ftplib.FTP:
+        secure = _SessionReusingFtpTls(timeout=self._timeout)
+        secure.encoding = "utf-8"
+        try:
+            secure.connect(form.host.strip(), int(form.port))
+            secure.auth()
+        except (ftplib.error_perm, ftplib.error_proto):
+            secure.close()
+            return self._connect_plain(form)
+
+        try:
+            secure.login(form.username.strip(), form.password)
+            secure.prot_p()
+            return secure
+        except Exception:
+            secure.close()
+            raise
+
+    def _connect_plain(self, form: ConnectionForm) -> ftplib.FTP:
+        plain = ftplib.FTP(timeout=self._timeout)
+        plain.encoding = "utf-8"
+        try:
+            plain.connect(form.host.strip(), int(form.port))
+            plain.login(form.username.strip(), form.password)
+            return plain
+        except Exception:
+            plain.close()
+            raise
 
     def disconnect(self) -> None:
         with self._lock:
@@ -241,6 +310,7 @@ class FtpService:
         step: str,
         upload_files: Iterable[SelectedEntry],
         previews: Iterable[SelectedEntry],
+        manifest: ManifestContext,
     ) -> UploadResult:
         with self._lock:
             ftp = self._require_ftp()
@@ -255,7 +325,18 @@ class FtpService:
             upload_plan = _avoid_collisions(planned)
             self._ensure_directory(ftp, target_directory)
 
+            manifest_name = _manifest_filename(manifest.task_name)
+            if any(
+                relative.casefold() == manifest_name.casefold()
+                for _, relative in upload_plan
+            ):
+                raise FtpServiceError(
+                    f"上传内容中存在保留文件名：{manifest_name}"
+                )
+
             uploaded: list[str] = []
+            uploaded_assets: list[str] = []
+            uploaded_previews: list[str] = []
             for item, relative in upload_plan:
                 remote_path = _remote_join(target_directory, relative)
                 relative_parent = PurePosixPath(relative).parent
@@ -276,8 +357,44 @@ class FtpService:
                 finally:
                     ftp.cwd(target_directory)
                 uploaded.append(remote_path)
+                if item.category == "preview":
+                    uploaded_previews.append(relative)
+                else:
+                    uploaded_assets.append(relative)
 
-            return UploadResult(target_directory, tuple(uploaded))
+            manifest_payload = {
+                "upload_files": uploaded_assets,
+                "publish_options": dict(manifest.publish_options),
+                "previews": uploaded_previews,
+                "entity_name": manifest.entity_name,
+                "type": manifest.asset_type,
+                "task_step": manifest.task_step,
+                "task_name": manifest.task_name,
+                "project": manifest.project,
+                "comment": manifest.comment,
+            }
+            manifest_bytes = (
+                json.dumps(
+                    manifest_payload,
+                    ensure_ascii=False,
+                    indent=4,
+                    default=str,
+                )
+                + "\n"
+            ).encode("utf-8")
+            manifest_path = _remote_join(target_directory, manifest_name)
+            ftp.cwd(target_directory)
+            ftp.storbinary(
+                f"STOR {manifest_name}",
+                io.BytesIO(manifest_bytes),
+            )
+            uploaded.append(manifest_path)
+
+            return UploadResult(
+                remote_directory=target_directory,
+                files=tuple(uploaded),
+                manifest_path=manifest_path,
+            )
 
     def _require_ftp(self) -> ftplib.FTP:
         if self._ftp is None:

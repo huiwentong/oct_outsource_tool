@@ -29,6 +29,8 @@ class WorkflowState:
     tasks_status: AsyncStatus = AsyncStatus.IDLE
     tasks_error: str = ""
     tasks: tuple[TaskOption, ...] = ()
+    step_status: AsyncStatus = AsyncStatus.IDLE
+    step_error: str = ""
 
     project: RemoteOption | None = None
     entity: RemoteOption | None = None
@@ -69,6 +71,8 @@ def validate_metadata(state: WorkflowState) -> str | None:
         return "请选择 Entity"
     if state.task is None:
         return "请选择 Task name"
+    if not state.task.step.strip():
+        return "正在识别任务 Step"
     if state.submit_type is None:
         return "请选择 Submit type"
     return None
@@ -81,7 +85,7 @@ def metadata_complete(state: WorkflowState) -> bool:
 def validate_content(state: WorkflowState) -> str | None:
     if not state.comment.strip():
         return "请填写 Comment"
-    if not state.upload_files:
+    if state.submit_type is SubmitType.PUBLISH and not state.upload_files:
         return "请至少选择一个 upload file 或文件夹"
     if not state.previews:
         return "请至少选择一个 preview 文件"

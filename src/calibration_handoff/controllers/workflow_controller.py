@@ -1,0 +1,357 @@
+from __future__ import annotations
+
+import copy
+from collections.abc import Callable, Iterable
+from dataclasses import replace
+from typing import Any
+
+from PySide6.QtCore import QObject, QRunnable, QThreadPool, Signal, Slot
+
+from calibration_handoff.models.domain import (
+    AsyncStatus,
+    ConnectionForm,
+    PageKey,
+    RemoteOption,
+    SelectedEntry,
+    SubmitType,
+    TaskOption,
+)
+from calibration_handoff.models.workflow import (
+    WorkflowState,
+    build_submission_dictionary,
+    validate_connection,
+    validate_content,
+    validate_metadata,
+)
+from calibration_handoff.services.ftp_service import FtpService
+
+
+class WorkerSignals(QObject):
+    succeeded = Signal(object)
+    failed = Signal(str)
+    completed = Signal()
+
+
+class AsyncWorker(QRunnable):
+    def __init__(self, function: Callable[[], Any]) -> None:
+        super().__init__()
+        self.function = function
+        self.signals = WorkerSignals()
+
+    @Slot()
+    def run(self) -> None:
+        try:
+            result = self.function()
+        except Exception as exc:
+            self.signals.failed.emit(str(exc) or exc.__class__.__name__)
+        else:
+            self.signals.succeeded.emit(result)
+        finally:
+            self.signals.completed.emit()
+
+
+def _merge_entries(
+    current: Iterable[SelectedEntry],
+    incoming: Iterable[SelectedEntry],
+) -> tuple[SelectedEntry, ...]:
+    entries = {entry.path: entry for entry in current}
+    entries.update({entry.path: entry for entry in incoming})
+    return tuple(entries.values())
+
+
+class WorkflowController(QObject):
+    state_changed = Signal(object)
+
+    def __init__(self, ftp_service: FtpService | None = None) -> None:
+        super().__init__()
+        self._ftp = ftp_service or FtpService()
+        self._state = WorkflowState()
+        self._pool = QThreadPool(self)
+        self._pool.setMaxThreadCount(3)
+        self._workers: set[AsyncWorker] = set()
+        self._entity_generation = 0
+        self._task_generation = 0
+        self.last_submission_dictionary: dict[str, Any] | None = None
+
+    @property
+    def state(self) -> WorkflowState:
+        return self._state
+
+    def emit_current_state(self) -> None:
+        self.state_changed.emit(copy.deepcopy(self._state))
+
+    def _publish(self) -> None:
+        self.state_changed.emit(copy.deepcopy(self._state))
+
+    def _run(
+        self,
+        function: Callable[[], Any],
+        on_success: Callable[[Any], None],
+        on_error: Callable[[str], None],
+    ) -> None:
+        worker = AsyncWorker(function)
+
+        def cleanup() -> None:
+            self._workers.discard(worker)
+
+        worker.signals.succeeded.connect(on_success)
+        worker.signals.failed.connect(on_error)
+        worker.signals.completed.connect(cleanup)
+        self._workers.add(worker)
+        self._pool.start(worker)
+
+    def set_connection_field(self, field: str, value: str) -> None:
+        self._state.connection_form = replace(
+            self._state.connection_form,
+            **{field: value},
+        )
+        if self._state.connection_status is AsyncStatus.ERROR:
+            self._state.connection_status = AsyncStatus.IDLE
+            self._state.connection_error = ""
+        self._publish()
+
+    def connect_ftp(self) -> None:
+        validation_error = validate_connection(self._state.connection_form)
+        if validation_error:
+            self._state.connection_status = AsyncStatus.ERROR
+            self._state.connection_error = validation_error
+            self._publish()
+            return
+
+        self._state.connection_status = AsyncStatus.LOADING
+        self._state.connection_error = ""
+        self._publish()
+        form = copy.copy(self._state.connection_form)
+
+        def connected(result: Any) -> None:
+            self._state.connection_status = AsyncStatus.SUCCESS
+            self._state.connection_confirmed = True
+            self._state.projects = result.projects
+            if not result.projects:
+                self._state.connection_status = AsyncStatus.ERROR
+                self._state.connection_error = (
+                    "已连接，但 FTP 根目录中没有可用的 Project 文件夹"
+                )
+                self._publish()
+                return
+            self._state.active_page = PageKey.METADATA
+            self._publish()
+
+        def failed(message: str) -> None:
+            self._state.connection_status = AsyncStatus.ERROR
+            self._state.connection_error = message
+            self._publish()
+
+        self._run(lambda: self._ftp.connect(form), connected, failed)
+
+    def set_project(self, project: RemoteOption | None) -> None:
+        if project == self._state.project:
+            return
+        self._entity_generation += 1
+        generation = self._entity_generation
+        self._task_generation += 1
+        self._state.project = project
+        self._state.entity = None
+        self._state.task = None
+        self._state.submit_type = None
+        self._state.entities = ()
+        self._state.tasks = ()
+        self._state.entities_error = ""
+        self._state.tasks_error = ""
+        self._state.tasks_status = AsyncStatus.IDLE
+        self._state.entities_status = AsyncStatus.IDLE
+        self._state.publish_options = {}
+
+        if project is None:
+            self._publish()
+            return
+
+        self._state.entities_status = AsyncStatus.LOADING
+        self._publish()
+
+        def loaded(options: Any) -> None:
+            if generation != self._entity_generation:
+                return
+            self._state.entities = tuple(options)
+            self._state.entities_status = AsyncStatus.SUCCESS
+            self._publish()
+
+        def failed(message: str) -> None:
+            if generation != self._entity_generation:
+                return
+            self._state.entities_status = AsyncStatus.ERROR
+            self._state.entities_error = message
+            self._publish()
+
+        self._run(lambda: self._ftp.list_entities(project.path), loaded, failed)
+
+    def set_entity(self, entity: RemoteOption | None) -> None:
+        if entity == self._state.entity:
+            return
+        self._task_generation += 1
+        generation = self._task_generation
+        self._state.entity = entity
+        self._state.task = None
+        self._state.submit_type = None
+        self._state.tasks = ()
+        self._state.tasks_error = ""
+        self._state.tasks_status = AsyncStatus.IDLE
+        self._state.publish_options = {}
+
+        project = self._state.project
+        if entity is None or project is None:
+            self._publish()
+            return
+
+        self._state.tasks_status = AsyncStatus.LOADING
+        self._publish()
+
+        def loaded(options: Any) -> None:
+            if generation != self._task_generation:
+                return
+            self._state.tasks = tuple(options)
+            self._state.tasks_status = AsyncStatus.SUCCESS
+            self._publish()
+
+        def failed(message: str) -> None:
+            if generation != self._task_generation:
+                return
+            self._state.tasks_status = AsyncStatus.ERROR
+            self._state.tasks_error = message
+            self._publish()
+
+        self._run(
+            lambda: self._ftp.list_tasks(project.path, entity.path),
+            loaded,
+            failed,
+        )
+
+    def set_task(self, task: TaskOption | None) -> None:
+        self._state.task = task
+        self._state.publish_options = {}
+        self._state.submission_status = AsyncStatus.IDLE
+        self._state.submission_error = ""
+        self._state.result_directory = None
+        self._publish()
+
+    def set_submit_type(self, submit_type: SubmitType | None) -> None:
+        self._state.submit_type = submit_type
+        self._state.submission_status = AsyncStatus.IDLE
+        self._state.submission_error = ""
+        self._state.result_directory = None
+        self._publish()
+
+    def go_to_publish(self) -> None:
+        error = validate_metadata(self._state)
+        if error:
+            self._state.tasks_error = error
+            self._publish()
+            return
+        self._state.active_page = PageKey.PUBLISH
+        self._publish()
+
+    def go_to_metadata(self) -> None:
+        self._state.active_page = PageKey.METADATA
+        self._publish()
+
+    def set_comment(self, comment: str) -> None:
+        self._state.comment = comment
+        self._publish()
+
+    def add_upload_files(self, entries: Iterable[SelectedEntry]) -> None:
+        self._state.upload_files = _merge_entries(
+            self._state.upload_files,
+            entries,
+        )
+        self._reset_submission_result()
+        self._publish()
+
+    def add_previews(self, entries: Iterable[SelectedEntry]) -> None:
+        self._state.previews = _merge_entries(self._state.previews, entries)
+        self._reset_submission_result()
+        self._publish()
+
+    def remove_upload_file(self, path: str) -> None:
+        self._state.upload_files = tuple(
+            entry for entry in self._state.upload_files if entry.path != path
+        )
+        self._reset_submission_result()
+        self._publish()
+
+    def remove_preview(self, path: str) -> None:
+        self._state.previews = tuple(
+            entry for entry in self._state.previews if entry.path != path
+        )
+        self._reset_submission_result()
+        self._publish()
+
+    def set_publish_options(self, options: dict[str, Any]) -> None:
+        self._state.publish_options = copy.deepcopy(options)
+        self._publish()
+
+    def submit(self) -> None:
+        validation_error = validate_content(self._state)
+        if validation_error:
+            self._state.submission_status = AsyncStatus.ERROR
+            self._state.submission_error = validation_error
+            self._publish()
+            return
+
+        try:
+            dictionary = build_submission_dictionary(self._state)
+        except ValueError as exc:
+            self._state.submission_status = AsyncStatus.ERROR
+            self._state.submission_error = str(exc)
+            self._publish()
+            return
+
+        self.last_submission_dictionary = dictionary
+        self._state.submission_status = AsyncStatus.LOADING
+        self._state.submission_error = ""
+        self._state.result_directory = None
+        self._state.uploaded_file_count = 0
+        self._publish()
+
+        upload_files = copy.copy(self._state.upload_files)
+        previews = copy.copy(self._state.previews)
+
+        def uploaded(result: Any) -> None:
+            self._state.submission_status = AsyncStatus.SUCCESS
+            self._state.result_directory = result.remote_directory
+            self._state.uploaded_file_count = len(result.files)
+            self._publish()
+
+        def failed(message: str) -> None:
+            self._state.submission_status = AsyncStatus.ERROR
+            self._state.submission_error = message
+            self._publish()
+
+        self._run(
+            lambda: self._ftp.upload(
+                dictionary["ftp"]["username"],
+                dictionary["entity"],
+                dictionary["step"],
+                upload_files,
+                previews,
+            ),
+            uploaded,
+            failed,
+        )
+
+    def reset_session(self) -> None:
+        self._entity_generation += 1
+        self._task_generation += 1
+        self._ftp.disconnect()
+        self._state = WorkflowState()
+        self.last_submission_dictionary = None
+        self._publish()
+
+    def shutdown(self) -> None:
+        self._pool.waitForDone(5000)
+        self._ftp.disconnect()
+
+    def _reset_submission_result(self) -> None:
+        self._state.submission_status = AsyncStatus.IDLE
+        self._state.submission_error = ""
+        self._state.result_directory = None
+        self._state.uploaded_file_count = 0

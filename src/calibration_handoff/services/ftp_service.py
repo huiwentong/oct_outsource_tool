@@ -1,0 +1,379 @@
+from __future__ import annotations
+
+import ftplib
+import io
+import json
+import posixpath
+import threading
+from collections.abc import Iterable
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
+from typing import Any
+
+from calibration_handoff.models.domain import (
+    ConnectResult,
+    ConnectionForm,
+    RemoteOption,
+    SelectedEntry,
+    SelectedEntryKind,
+    TaskOption,
+    UploadResult,
+)
+
+IGNORED_DIRECTORIES = frozenset(
+    {
+        ".git",
+        ".svn",
+        "$RECYCLE.BIN",
+        "System Volume Information",
+    }
+)
+TASK_MANIFESTS = ("_task.json", "task.json")
+
+
+class FtpServiceError(RuntimeError):
+    pass
+
+
+@dataclass(slots=True, frozen=True)
+class PlannedUpload:
+    local_path: Path
+    relative_path: PurePosixPath
+
+
+def _safe_segment(value: str) -> bool:
+    return bool(
+        value
+        and value not in {".", ".."}
+        and "/" not in value
+        and "\\" not in value
+        and "\0" not in value
+        and "\r" not in value
+        and "\n" not in value
+    )
+
+
+def _normalize_remote_path(value: str) -> str:
+    if "\0" in value or "\\" in value:
+        raise FtpServiceError("FTP 路径包含无效字符")
+    parts = [part.strip() for part in value.split("/") if part.strip()]
+    if any(not _safe_segment(part) for part in parts):
+        raise FtpServiceError("FTP 路径包含无效目录")
+    return "/" + "/".join(parts)
+
+
+def _remote_join(*parts: str) -> str:
+    segments: list[str] = []
+    for part in parts:
+        segments.extend(segment.strip() for segment in part.split("/") if segment.strip())
+    if any(not _safe_segment(segment) for segment in segments):
+        raise FtpServiceError("FTP 路径包含无效目录")
+    return "/" + "/".join(segments)
+
+
+def _manifest_step(raw: bytes) -> str | None:
+    try:
+        payload: Any = json.loads(raw.decode("utf-8-sig"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+
+    publish = payload.get("publish")
+    nested_step = publish.get("step") if isinstance(publish, dict) else None
+    value = (
+        payload.get("step")
+        or payload.get("publishStep")
+        or payload.get("publish_step")
+        or nested_step
+    )
+    return value.strip() if isinstance(value, str) and value.strip() else None
+
+
+def _collect_directory(directory: Path, relative: PurePosixPath, result: list[PlannedUpload]) -> None:
+    for child in sorted(directory.iterdir(), key=lambda item: item.name.lower()):
+        if child.is_symlink():
+            continue
+        child_relative = relative / child.name
+        if child.is_dir():
+            _collect_directory(child, child_relative, result)
+        elif child.is_file():
+            result.append(PlannedUpload(child, child_relative))
+
+
+def collect_local_uploads(
+    upload_files: Iterable[SelectedEntry],
+    previews: Iterable[SelectedEntry],
+) -> list[PlannedUpload]:
+    planned: list[PlannedUpload] = []
+
+    for entry in upload_files:
+        source = Path(entry.path)
+        if source.is_dir():
+            _collect_directory(source, PurePosixPath(entry.name), planned)
+        elif source.is_file():
+            planned.append(PlannedUpload(source, PurePosixPath(entry.name)))
+        else:
+            raise FtpServiceError(f"无法读取上传路径：{entry.path}")
+
+    for entry in previews:
+        source = Path(entry.path)
+        if entry.kind is not SelectedEntryKind.FILE or not source.is_file():
+            raise FtpServiceError(f"Preview 必须是一个文件：{entry.path}")
+        if source.suffix.lower() not in {".mov", ".mp4"}:
+            raise FtpServiceError(f"Preview 仅支持 MOV / MP4：{entry.name}")
+        planned.append(PlannedUpload(source, PurePosixPath(entry.name)))
+
+    if not planned:
+        raise FtpServiceError("没有可上传的文件")
+
+    return planned
+
+
+def _avoid_collisions(planned: Iterable[PlannedUpload]) -> list[tuple[PlannedUpload, str]]:
+    used: set[str] = set()
+    output: list[tuple[PlannedUpload, str]] = []
+    for item in planned:
+        relative = item.relative_path
+        key = relative.as_posix().casefold()
+        suffix = 1
+        while key in used:
+            name = relative.name
+            extension = "".join(Path(name).suffixes)
+            stem = name[: -len(extension)] if extension else name
+            relative = relative.with_name(f"{stem} ({suffix}){extension}")
+            key = relative.as_posix().casefold()
+            suffix += 1
+        used.add(key)
+        output.append((item, relative.as_posix()))
+    return output
+
+
+class FtpService:
+    def __init__(self, timeout: float = 20.0) -> None:
+        self._timeout = timeout
+        self._ftp: ftplib.FTP | None = None
+        self._username = ""
+        self._root_path = "/"
+        self._lock = threading.RLock()
+
+    @property
+    def is_connected(self) -> bool:
+        return self._ftp is not None
+
+    def connect(self, form: ConnectionForm) -> ConnectResult:
+        with self._lock:
+            self.disconnect()
+            ftp = ftplib.FTP(timeout=self._timeout)
+            try:
+                ftp.encoding = "utf-8"
+                ftp.connect(form.host.strip(), int(form.port))
+                ftp.login(form.username.strip(), form.password)
+                ftp.set_pasv(True)
+                self._ftp = ftp
+                self._username = form.username.strip()
+                self._root_path = self._current_directory()
+                projects = tuple(
+                    option
+                    for option in self._list_directories(self._root_path)
+                    if option.name != self._username
+                )
+                return ConnectResult(projects, self._root_path)
+            except Exception:
+                try:
+                    ftp.close()
+                except OSError:
+                    pass
+                self._ftp = None
+                self._username = ""
+                raise
+
+    def disconnect(self) -> None:
+        with self._lock:
+            ftp = self._ftp
+            self._ftp = None
+            self._username = ""
+            if ftp is None:
+                return
+            try:
+                ftp.quit()
+            except Exception:
+                try:
+                    ftp.close()
+                except OSError:
+                    pass
+
+    def list_entities(self, project_path: str) -> tuple[RemoteOption, ...]:
+        with self._lock:
+            return self._list_directories(_normalize_remote_path(project_path))
+
+    def list_tasks(
+        self,
+        project_path: str,
+        entity_path: str,
+    ) -> tuple[TaskOption, ...]:
+        with self._lock:
+            safe_project = _normalize_remote_path(project_path)
+            safe_entity = _normalize_remote_path(entity_path)
+            if not safe_entity.startswith(f"{safe_project}/"):
+                raise FtpServiceError("Entity 路径不属于当前 Project")
+
+            tasks: list[TaskOption] = []
+            for option in self._list_directories(safe_entity):
+                try:
+                    step = self._read_task_step(option.path)
+                except Exception:
+                    step = None
+                tasks.append(
+                    TaskOption(
+                        name=option.name,
+                        path=option.path,
+                        step=step if step and _safe_segment(step) else option.name,
+                        step_source="manifest" if step and _safe_segment(step) else "task_name",
+                    )
+                )
+            return tuple(tasks)
+
+    def upload(
+        self,
+        username: str,
+        entity: str,
+        step: str,
+        upload_files: Iterable[SelectedEntry],
+        previews: Iterable[SelectedEntry],
+    ) -> UploadResult:
+        with self._lock:
+            ftp = self._require_ftp()
+            safe_username = username.strip()
+            safe_entity = entity.strip()
+            safe_step = step.strip()
+            if not all(_safe_segment(value) for value in (safe_username, safe_entity, safe_step)):
+                raise FtpServiceError("上传目录包含无效字符")
+
+            target_directory = _remote_join("/", safe_username, safe_entity, safe_step)
+            planned = collect_local_uploads(upload_files, previews)
+            upload_plan = _avoid_collisions(planned)
+            self._ensure_directory(ftp, target_directory)
+
+            uploaded: list[str] = []
+            for item, relative in upload_plan:
+                remote_path = _remote_join(target_directory, relative)
+                relative_parent = PurePosixPath(relative).parent
+                remote_parent = (
+                    target_directory
+                    if str(relative_parent) == "."
+                    else _remote_join(target_directory, relative_parent.as_posix())
+                )
+                self._ensure_directory(ftp, remote_parent)
+                ftp.cwd(remote_parent)
+                try:
+                    with item.local_path.open("rb") as handle:
+                        ftp.storbinary(
+                            f"STOR {PurePosixPath(relative).name}",
+                            handle,
+                            blocksize=1024 * 1024,
+                        )
+                finally:
+                    ftp.cwd(target_directory)
+                uploaded.append(remote_path)
+
+            return UploadResult(target_directory, tuple(uploaded))
+
+    def _require_ftp(self) -> ftplib.FTP:
+        if self._ftp is None:
+            raise FtpServiceError("FTP 连接已断开，请重新连接")
+        return self._ftp
+
+    def _current_directory(self) -> str:
+        ftp = self._require_ftp()
+        try:
+            return _normalize_remote_path(ftp.pwd())
+        except Exception:
+            return "/"
+
+    def _entries(self, remote_path: str) -> dict[str, str]:
+        ftp = self._require_ftp()
+        try:
+            return {
+                name: (str(facts.get("type", "")).lower() if isinstance(facts, dict) else "")
+                for name, facts in ftp.mlsd(remote_path, facts=["type"])
+                if _safe_segment(name)
+            }
+        except (ftplib.error_perm, ftplib.error_temp, AttributeError):
+            return self._fallback_entries(remote_path)
+
+    def _fallback_entries(self, remote_path: str) -> dict[str, str]:
+        ftp = self._require_ftp()
+        names = ftp.nlst(remote_path)
+        result: dict[str, str] = {}
+        original = ftp.pwd()
+        for raw_name in names:
+            name = posixpath.basename(raw_name.rstrip("/"))
+            if not _safe_segment(name) or name in {".", ".."}:
+                continue
+            candidate = _remote_join(remote_path, name)
+            try:
+                ftp.cwd(candidate)
+                result[name] = "dir"
+            except ftplib.error_perm:
+                result[name] = "file"
+            finally:
+                try:
+                    ftp.cwd(original)
+                except ftplib.error_perm:
+                    pass
+        return result
+
+    def _list_directories(self, parent: str) -> tuple[RemoteOption, ...]:
+        options: list[RemoteOption] = []
+        for name, entry_type in self._entries(parent).items():
+            if (
+                entry_type == "dir"
+                and not name.startswith(".")
+                and name not in IGNORED_DIRECTORIES
+            ):
+                options.append(
+                    RemoteOption(
+                        name=name,
+                        path=_remote_join(parent, name),
+                    )
+                )
+        return tuple(sorted(options, key=lambda option: option.name.casefold()))
+
+    def _read_task_step(self, task_path: str) -> str | None:
+        ftp = self._require_ftp()
+        entries = self._entries(task_path)
+        filename = next((name for name in TASK_MANIFESTS if name in entries), None)
+        if filename is None:
+            return None
+
+        buffer = io.BytesIO()
+        try:
+            ftp.retrbinary(f"RETR {_remote_join(task_path, filename)}", buffer.write)
+        except (ftplib.error_perm, ftplib.error_temp):
+            return None
+        return _manifest_step(buffer.getvalue())
+
+    @staticmethod
+    def _ensure_directory(ftp: ftplib.FTP, remote_directory: str) -> None:
+        safe_path = _normalize_remote_path(remote_directory)
+        original = "/"
+        try:
+            original = ftp.pwd()
+        except ftplib.all_errors:
+            pass
+
+        current = "/"
+        try:
+            for segment in safe_path.strip("/").split("/"):
+                current = _remote_join(current, segment)
+                try:
+                    ftp.cwd(current)
+                except ftplib.error_perm:
+                    ftp.mkd(current)
+                    ftp.cwd(current)
+        finally:
+            try:
+                ftp.cwd(original)
+            except ftplib.all_errors:
+                pass

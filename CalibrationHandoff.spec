@@ -7,8 +7,31 @@ project_root = Path(SPECPATH)
 a = Analysis(
     [str(project_root / "src" / "calibration_handoff" / "app.py")],
     pathex=[str(project_root / "src")],
-    binaries=[],
-    datas=[],
+    binaries=[
+        (
+            str(
+                project_root
+                / ".venv"
+                / "Lib"
+                / "site-packages"
+                / "shiboken6"
+                / "shiboken6.abi3.dll"
+            ),
+            "PySide6",
+        ),
+    ],
+    datas=[
+        (
+            str(
+                project_root
+                / "src"
+                / "calibration_handoff"
+                / "resources"
+                / "app.ico"
+            ),
+            "calibration_handoff/resources",
+        ),
+    ],
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},

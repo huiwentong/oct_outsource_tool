@@ -6,6 +6,27 @@ import sys
 import traceback
 from pathlib import Path
 
+_QT_DLL_DIRECTORIES: list[object] = []
+
+
+def _prepare_frozen_qt_runtime() -> None:
+    if sys.platform != "win32" or not getattr(sys, "frozen", False):
+        return
+    bundle_root = Path(getattr(sys, "_MEIPASS", Path(sys.executable).parent))
+    search_paths = [
+        bundle_root / "PySide6",
+        bundle_root / "shiboken6",
+    ]
+    current_path = os.environ.get("PATH", "")
+    for directory in reversed(search_paths):
+        if not directory.is_dir():
+            continue
+        _QT_DLL_DIRECTORIES.append(os.add_dll_directory(str(directory)))
+        os.environ["PATH"] = f"{directory}{os.pathsep}{current_path}"
+
+
+_prepare_frozen_qt_runtime()
+
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication, QMessageBox

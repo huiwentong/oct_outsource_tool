@@ -153,7 +153,7 @@ class PublishPage(QWidget):
         root.addLayout(options_header)
         root.addSpacing(6)
         path_hint = QLabel(
-            "所有的发布选项有关于文件的，都需要填入的是已经在upload_files中文件的相对路径"
+            "发布选项中的文件必须已加入 upload_files。可填写本地绝对路径或上传相对路径（如 Textures/color.exr）。"
         )
         path_hint.setObjectName("publishPathHint")
         path_hint.setWordWrap(True)
@@ -268,7 +268,6 @@ class PublishPage(QWidget):
         self.options_host.set_value(state.publish_options)
         self.options_host.set_step(state.task.step)
         publish_options_enabled = state.submit_type is SubmitType.PUBLISH
-        self.options_host.setEnabled(publish_options_enabled)
         self.options_hint.setText(
             "动态配置区" if publish_options_enabled else "Daily 不适用"
         )
@@ -276,13 +275,14 @@ class PublishPage(QWidget):
         loading = state.submission_status is AsyncStatus.LOADING
         succeeded = state.submission_status is AsyncStatus.SUCCESS
         disabled = loading or succeeded
+        self.options_host.setEnabled(publish_options_enabled and not disabled)
         self.back_button.setEnabled(not loading)
         self.comment_edit.setEnabled(not disabled)
         self.upload_card.set_disabled(disabled)
         self.previews_card.set_disabled(disabled)
         self.submit_button.setEnabled(not disabled)
         self.submit_button.setText(
-            "正在上传…"
+            (state.submission_stage or "正在上传…")
             if loading
             else "上传完成"
             if succeeded

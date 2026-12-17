@@ -102,3 +102,24 @@ class ModOption:
     ma_file: str = ''
     zb_file: str = ''
     extra_files: list[str] = field(default_factory=list)
+
+@dataclass(slots=True)
+class BlkOption:
+    ma_file: str = ''
+    is_split_task: bool = False
+
+@dataclass(slots=True)
+class AniOption:
+    ma_file: str = ''
+    is_split_task: bool = False
+
+
+PUBLISH_OPTION_COMPONENTS = {
+    "mod": ModOption,
+    "tex": TexOption,
+    "fur": FurOption,
+    "rig": RigOption,
+    "lay": LayOption,
+    "blk": BlkOption,
+    "ani": AniOption,
+}

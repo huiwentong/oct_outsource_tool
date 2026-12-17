@@ -46,6 +46,8 @@ class FakeFtpService:
         upload_files: tuple[SelectedEntry, ...],
         previews: tuple[SelectedEntry, ...],
         manifest: ManifestContext,
+        *,
+        upload_plan=None,
     ) -> UploadResult:
         self.upload_arguments = (
             username,
@@ -160,12 +162,27 @@ def test_controller_wires_the_entire_workflow(tmp_path: Path, caplog, passed) ->
     controller.go_to_publish()
     assert controller.state.active_page is PageKey.PUBLISH
 
-    controller.set_comment("Ready")
+    asset = tmp_path / "asset.txt"
+    preview = tmp_path / "preview.mp4"
+    asset.touch()
+    preview.touch()
     controller.add_upload_files(
-        (SelectedEntry("C:/asset.txt", "asset.txt", SelectedEntryKind.FILE),)
+        (SelectedEntry(str(asset), asset.name, SelectedEntryKind.FILE),)
     )
     controller.add_previews(
-        (SelectedEntry("C:/preview.mp4", "preview.mp4", SelectedEntryKind.FILE),)
+        (SelectedEntry(str(preview), preview.name, SelectedEntryKind.FILE),)
+    )
+    controller.set_comment("短")
+    with patch("calibration_handoff.controllers.workflow_controller.build_upload_plan") as scan:
+        _wait_for(controller, lambda: controller.state.submission_status is AsyncStatus.ERROR,
+                  controller.submit)
+        scan.assert_not_called()
+    assert "备注" in controller.state.submission_error
+    controller.set_comment("Ready")
+    stages = []
+    controller.state_changed.connect(
+        lambda state: stages.append(state.submission_stage)
+        if state.submission_status is AsyncStatus.LOADING else None
     )
     warnings = []
     controller.upload_check_failed.connect(warnings.append)
@@ -188,13 +205,14 @@ def test_controller_wires_the_entire_workflow(tmp_path: Path, caplog, passed) ->
         assert "app.log" in warnings[1]
         assert "Traceback" in caplog.text
         assert "RuntimeError: broken check" in caplog.text
-        assert check.call_args.args[0]["upload_files"] == ["C:/asset.txt"]
+        assert check.call_args.args[0]["upload_files"] == [str(asset)]
         _wait_for(
             controller,
             lambda: controller.state.submission_status is AsyncStatus.SUCCESS,
             controller.submit,
         )
         assert len(warnings) == 2
+        assert stages[-4:] == ["正在检查…", "正在扫描文件…", "正在核对文件…", "正在上传…"]
 
     assert controller.last_submission_dictionary is not None
     assert controller.last_submission_dictionary["step"] == "lighting"

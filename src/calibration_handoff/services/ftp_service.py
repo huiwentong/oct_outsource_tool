@@ -4,13 +4,17 @@ import ftplib
 import io
 import json
 import logging
+import os
 import posixpath
 import re
 import threading
+from time import perf_counter
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
+
+from calibration_handoff.services.upload_check import resolve_publish_options
 
 from calibration_handoff.models.domain import (
     ConnectResult,
@@ -119,14 +123,17 @@ def _collect_directory(
     category: str,
     result: list[PlannedUpload],
 ) -> None:
-    for child in sorted(directory.iterdir(), key=lambda item: item.name.lower()):
+    # Windows directory enumeration already supplies the file type, including on SMB.
+    with os.scandir(directory) as entries:
+        children = sorted(entries, key=lambda item: item.name.lower())
+    for child in children:
         if child.is_symlink():
             continue
         child_relative = relative / child.name
-        if child.is_dir():
-            _collect_directory(child, child_relative, category, result)
-        elif child.is_file():
-            result.append(PlannedUpload(child, child_relative, category))
+        if child.is_dir(follow_symlinks=False):
+            _collect_directory(Path(child.path), child_relative, category, result)
+        elif child.is_file(follow_symlinks=False):
+            result.append(PlannedUpload(Path(child.path), child_relative, category))
 
 
 def collect_local_uploads(
@@ -136,7 +143,8 @@ def collect_local_uploads(
     planned: list[PlannedUpload] = []
 
     for entry in upload_files:
-        source = Path(entry.path)
+        # Resolve only selected roots, never every file under a network share.
+        source = Path(entry.path).resolve()
         if source.is_dir():
             _collect_directory(
                 source,
@@ -167,7 +175,25 @@ def collect_local_uploads(
     return planned
 
 
-def _avoid_collisions(planned: Iterable[PlannedUpload]) -> list[tuple[PlannedUpload, str]]:
+UploadPlan = list[tuple[PlannedUpload, str]]
+
+
+def build_upload_plan(
+    upload_files: Iterable[SelectedEntry], previews: Iterable[SelectedEntry]
+) -> UploadPlan:
+    start = perf_counter()
+    logging.info("Upload scan started")
+    planned = collect_local_uploads(upload_files, previews)
+    scanned = perf_counter()
+    plan = _avoid_collisions(planned)
+    logging.info(
+        "Upload scan: %d files including previews, scan %.3fs, naming %.3fs",
+        len(plan), scanned - start, perf_counter() - scanned,
+    )
+    return plan
+
+
+def _avoid_collisions(planned: Iterable[PlannedUpload]) -> UploadPlan:
     used: set[str] = set()
     output: list[tuple[PlannedUpload, str]] = []
     for item in planned:
@@ -316,6 +342,8 @@ class FtpService:
         upload_files: Iterable[SelectedEntry],
         previews: Iterable[SelectedEntry],
         manifest: ManifestContext,
+        *,
+        upload_plan: UploadPlan | None = None,
     ) -> UploadResult:
         with self._lock:
             ftp = self._require_ftp()
@@ -326,9 +354,16 @@ class FtpService:
                 raise FtpServiceError("上传目录包含无效字符")
 
             target_directory = _remote_join("/", safe_username, safe_entity, safe_step)
-            planned = collect_local_uploads(upload_files, previews)
-            upload_plan = _avoid_collisions(planned)
+            if upload_plan is None:
+                upload_plan = build_upload_plan(upload_files, previews)
+            options = (
+                resolve_publish_options(step, manifest.publish_options, upload_plan)
+                if manifest.publish_options else {}
+            )
+            started = perf_counter()
+            logging.info("FTP transfer started: %d files", len(upload_plan))
             self._ensure_directory(ftp, target_directory)
+            ensured = {target_directory}
 
             manifest_name = _manifest_filename(manifest.task_name)
             if any(
@@ -350,7 +385,9 @@ class FtpService:
                     if str(relative_parent) == "."
                     else _remote_join(target_directory, relative_parent.as_posix())
                 )
-                self._ensure_directory(ftp, remote_parent)
+                if remote_parent not in ensured:
+                    self._ensure_directory(ftp, remote_parent)
+                    ensured.add(remote_parent)
                 ftp.cwd(remote_parent)
                 try:
                     with item.local_path.open("rb") as handle:
@@ -367,9 +404,10 @@ class FtpService:
                 else:
                     uploaded_assets.append(relative)
 
+            logging.info("FTP files uploaded in %.3fs; writing manifest", perf_counter() - started)
             manifest_payload = {
                 "upload_files": uploaded_assets,
-                "publish_options": dict(manifest.publish_options),
+                "publish_options": options,
                 "previews": uploaded_previews,
                 "entity_name": manifest.entity_name,
                 "type": manifest.asset_type,
@@ -394,6 +432,7 @@ class FtpService:
                 io.BytesIO(manifest_bytes),
             )
             uploaded.append(manifest_path)
+            logging.info("FTP transfer complete in %.3fs", perf_counter() - started)
 
             return UploadResult(
                 remote_directory=target_directory,

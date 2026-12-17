@@ -4,6 +4,7 @@ import copy
 import logging
 from collections.abc import Callable, Iterable
 from dataclasses import replace
+from time import perf_counter
 from typing import Any
 
 from PySide6.QtCore import QObject, QRunnable, QThreadPool, QTimer, Signal, Slot
@@ -28,7 +29,7 @@ from calibration_handoff.models.workflow import (
 )
 from calibration_handoff.services import upload_check
 from calibration_handoff.services.catalog_api import CatalogApiService
-from calibration_handoff.services.ftp_service import FtpService
+from calibration_handoff.services.ftp_service import FtpService, FtpServiceError, build_upload_plan
 from calibration_handoff.services.settings_store import SavedSettings, SettingsStore
 
 
@@ -72,6 +73,7 @@ def _merge_entries(
 class WorkflowController(QObject):
     state_changed = Signal(object)
     upload_check_failed = Signal(str)
+    _upload_stage = Signal(str)
 
     def __init__(
         self,
@@ -107,6 +109,13 @@ class WorkflowController(QObject):
         self._save_timer.setInterval(700)
         self._save_timer.timeout.connect(self._save_settings)
         self.last_submission_dictionary: dict[str, Any] | None = None
+        self._upload_stage.connect(self._set_upload_stage)
+
+    @Slot(str)
+    def _set_upload_stage(self, stage: str) -> None:
+        if self._state.submission_status is AsyncStatus.LOADING:
+            self._state.submission_stage = stage
+            self._publish()
 
     @property
     def state(self) -> WorkflowState:
@@ -424,6 +433,8 @@ class WorkflowController(QObject):
         self._save_timer.start()
 
     def submit(self) -> None:
+        if self._state.submission_status is AsyncStatus.LOADING:
+            return
         validation_error = validate_content(self._state)
         if validation_error:
             self._state.submission_status = AsyncStatus.ERROR
@@ -442,6 +453,7 @@ class WorkflowController(QObject):
 
         self.last_submission_dictionary = dictionary
         self._state.submission_status = AsyncStatus.LOADING
+        self._state.submission_stage = "正在检查…"
         self._state.submission_error = ""
         self._state.result_directory = None
         self._state.uploaded_file_count = 0
@@ -451,16 +463,34 @@ class WorkflowController(QObject):
         previews = copy.copy(self._state.previews)
 
         def check_and_upload() -> UploadResult | str:
+            checked = copy.deepcopy(dictionary)
+            publish = checked["submit_type"] == SubmitType.PUBLISH.value
             try:
-                problem = upload_check.check_before_upload(copy.deepcopy(dictionary))
+                started = perf_counter()
+                problem = upload_check.check_required_fields(checked)
+                logging.info("Required fields %s in %.3fs", "failed" if problem else "passed",
+                             perf_counter() - started)
+                if problem:
+                    return problem
+                self._upload_stage.emit("正在扫描文件…")
+                plan = build_upload_plan(upload_files, previews)
+                self._upload_stage.emit("正在核对文件…")
+                started = perf_counter()
+                problem = upload_check.check_before_upload(checked, upload_plan=plan)
+                logging.info("Upload check %s in %.3fs", "failed" if problem else "passed",
+                             perf_counter() - started)
                 if problem is not None and not isinstance(problem, str):
                     raise TypeError("check_before_upload must return str or None")
+            except (FtpServiceError, OSError) as exc:
+                logging.exception("Could not prepare upload")
+                return str(exc)
             except Exception:
                 logging.exception("Upload pre-check crashed")
                 return "上传前检查程序发生异常，已中止上传。请查看 app.log 中的错误堆栈。"
             if problem:
                 return problem
 
+            self._upload_stage.emit("正在上传…")
             return self._ftp.upload(
                 dictionary["ftp"]["username"],
                 dictionary["entity"],
@@ -473,8 +503,9 @@ class WorkflowController(QObject):
                     task_step=dictionary["step"],
                     task_name=dictionary["task_name"],
                     comment=dictionary["comment"],
-                    publish_options=dict(dictionary["publish_options"]),
+                    publish_options=checked["publish_options"] if publish else {},
                 ),
+                upload_plan=plan,
             )
 
         def failed(message: str) -> None:

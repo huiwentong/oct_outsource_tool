@@ -43,6 +43,7 @@ class WorkflowState:
     publish_options: dict[str, Any] = field(default_factory=dict)
 
     submission_status: AsyncStatus = AsyncStatus.IDLE
+    submission_stage: str = ""
     submission_error: str = ""
     result_directory: str | None = None
     uploaded_file_count: int = 0

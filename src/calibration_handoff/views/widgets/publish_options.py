@@ -7,6 +7,7 @@ from typing import Any, get_origin
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
+    QCheckBox,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -21,18 +22,10 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from calibration_handoff.models import domain
-
-
-PUBLISH_OPTION_COMPONENTS = {
-    "mod": domain.ModOption,
-    "tex": domain.TexOption,
-    "fur": domain.FurOption,
-    "rig": domain.RigOption,
-    "lay": domain.LayOption,
-}
+from calibration_handoff.models.domain import PUBLISH_OPTION_COMPONENTS
 
 FIELD_LABELS = {
+    "is_split_task": "拆分任务",
     "ma_file": "Maya 文件",
     "zb_file": "ZBrush 文件",
     "extra_files": "附加文件",
@@ -151,6 +144,7 @@ class OptionComponent(QFrame):
         grid.setVerticalSpacing(6)
         inputs = [f for f in fields(self.stepModel) if f.type in ("str", str)]
         int_inputs = [f for f in fields(self.stepModel) if f.type in ("int", int)]
+        bool_inputs = [f for f in fields(self.stepModel) if f.type in ("bool", bool)]
         for index, field in enumerate(inputs + int_inputs):
             name = field.name
             label = self._label(name)
@@ -171,6 +165,16 @@ class OptionComponent(QFrame):
             grid.addWidget(label, 0, index * 2)
             grid.addWidget(edit, 0, index * 2 + 1)
             grid.setColumnStretch(index * 2 + 1, 1 if field.type in ("str", str) else 0)
+
+        for index, field in enumerate(bool_inputs):
+            name = field.name
+            checkbox = QCheckBox(FIELD_LABELS.get(name, name))
+            checkbox.setObjectName("optionBool")
+            checkbox.setToolTip(name)
+            checkbox.setCursor(Qt.CursorShape.PointingHandCursor)
+            checkbox.setChecked(getattr(self.stepModel, name))
+            checkbox.toggled.connect(lambda checked, key=name: self.set_value(key, checked))
+            grid.addWidget(checkbox, 0, 2 * (len(inputs) + len(int_inputs)) + index)
 
         for field in fields(self.stepModel):
             kind = get_origin(field.type) or field.type
@@ -232,7 +236,7 @@ class PublishOptionsHost(QFrame):
             if item.widget():
                 item.widget().deleteLater()
 
-        factory = PUBLISH_OPTION_COMPONENTS.get(step)
+        factory = PUBLISH_OPTION_COMPONENTS.get(step.strip().lower())
         if factory and self._on_change:
             widget = OptionComponent(factory, self._on_change)
         else:

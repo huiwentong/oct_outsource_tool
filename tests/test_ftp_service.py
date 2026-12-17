@@ -128,6 +128,47 @@ def test_catalog_discovery_and_upload(
     service.disconnect()
 
 
+def test_publish_options_follow_actual_upload_names(ftp_server, tmp_path):
+    from calibration_handoff.services.ftp_service import build_upload_plan
+    from calibration_handoff.services.upload_check import check_publish_files
+
+    host, port, remote = ftp_server
+    first = tmp_path / "a" / "hero.ma"
+    second = tmp_path / "b" / "hero.ma"
+    texture = tmp_path / "Textures" / "color.exr"
+    for path in (first, second, texture):
+        path.parent.mkdir()
+        path.write_text(path.parent.name)
+    entries = (
+        SelectedEntry(str(first), first.name, SelectedEntryKind.FILE),
+        SelectedEntry(str(second), second.name, SelectedEntryKind.FILE),
+        SelectedEntry(str(texture.parent), "Textures", SelectedEntryKind.DIRECTORY),
+    )
+    plan = build_upload_plan(entries, ())
+    data = dict(step="tex", submit_type="publish", comment="ready",
+                upload_files=[entry.path for entry in entries],
+                publish_options={"ma_file": str(second), "src_tex_files": [str(texture)],
+                                 "turntable_frame_step": 4})
+    assert check_publish_files(data, upload_plan=plan) is None
+    assert data["publish_options"]["ma_file"] == "hero (1).ma"
+    service = FtpService(timeout=5)
+    service.connect(ConnectionForm(host, str(port), "tester", "secret"))
+    try:
+        service.upload("tester", "Hero", "tex", entries, (),
+                       ManifestContext("Project", "Hero", "tex", "Texture", "ready",
+                                       data["publish_options"]), upload_plan=plan)
+    finally:
+        service.disconnect()
+    target = remote / "tester" / "Hero" / "tex"
+    manifest = json.loads((target / "Texture_manifest.json").read_text(encoding="utf-8"))
+    assert manifest["upload_files"] == ["hero.ma", "hero (1).ma", "Textures/color.exr"]
+    assert manifest["publish_options"] == {
+        "ma_file": "hero (1).ma", "src_tex_files": ["Textures/color.exr"],
+        "turntable_frame_step": 4,
+    }
+    assert (target / "hero (1).ma").read_text() == "b"
+
+
 def test_rejects_non_video_preview(tmp_path: Path) -> None:
     from calibration_handoff.services.ftp_service import collect_local_uploads
 

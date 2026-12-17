@@ -612,6 +612,22 @@ QLineEdit#optionPath, QSpinBox#optionInteger {
     font-size: 12px;
 }
 
+QCheckBox#optionBool {
+    spacing: 7px;
+    padding: 0 6px;
+    color: #34483f;
+    font-size: 12px;
+    font-weight: 600;
+}
+
+QCheckBox#optionBool:checked {
+    color: #216b5d;
+}
+
+QCheckBox#optionBool:disabled {
+    color: #929b95;
+}
+
 QSpinBox#optionInteger {
     min-width: 92px;
 }

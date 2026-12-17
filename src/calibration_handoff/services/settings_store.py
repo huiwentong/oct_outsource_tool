@@ -5,6 +5,7 @@ import configparser
 import ctypes
 import io
 import json
+import logging
 import os
 import sys
 from ctypes import wintypes
@@ -93,6 +94,7 @@ def _unprotect_password(value: str) -> str:
         encrypted = base64.b64decode(value.removeprefix("dpapi:"), validate=True)
         return _dpapi(encrypted, protect=False).decode("utf-8")
     except (OSError, ValueError, UnicodeDecodeError):
+        logging.warning("Could not decrypt saved password")
         return ""
 
 
@@ -106,7 +108,7 @@ class SettingsStore:
             return Path(sys.executable).resolve().parent / SETTINGS_FILENAME
         return Path(__file__).resolve().parents[3] / SETTINGS_FILENAME
 
-    def load(self) -> SavedSettings:
+    def load(self, *, reset_publish_options: bool = False) -> SavedSettings:
         if not self.path.is_file():
             return SavedSettings()
 
@@ -118,11 +120,18 @@ class SettingsStore:
                 parser["metadata"] if parser.has_section("metadata") else {}
             )
             content = parser["content"] if parser.has_section("content") else {}
+            if reset_publish_options and content.get("publish_options_json", "{}") != "{}":
+                content["publish_options_json"] = "{}"
+                try:
+                    self._write(parser)
+                except OSError:
+                    logging.exception("Could not clear publish options in %s", self.path)
 
             submit_raw = str(metadata.get("submit_type", "")).strip()
             try:
                 submit_type = SubmitType(submit_raw) if submit_raw else None
             except ValueError:
+                logging.warning("Invalid saved submission type")
                 submit_type = None
 
             return SavedSettings(
@@ -142,7 +151,9 @@ class SettingsStore:
                     expected=dict,
                 ),
             )
-        except (OSError, configparser.Error, TypeError):
+        except (OSError, configparser.Error, TypeError, UnicodeDecodeError) as exc:
+            # Parser exceptions may include lines containing credentials.
+            logging.warning("Could not load %s (%s)", self.path, type(exc).__name__)
             return SavedSettings()
 
     def save(self, settings: SavedSettings) -> None:
@@ -170,6 +181,9 @@ class SettingsStore:
             ),
         }
 
+        self._write(parser)
+
+    def _write(self, parser: configparser.ConfigParser) -> None:
         stream = io.StringIO()
         parser.write(stream)
         temporary = self.path.with_suffix(self.path.suffix + ".tmp")
@@ -187,5 +201,6 @@ class SettingsStore:
         try:
             value = json.loads(raw)
         except json.JSONDecodeError:
+            logging.warning("Invalid JSON in saved settings", exc_info=True)
             return expected()
         return value if isinstance(value, expected) else expected()

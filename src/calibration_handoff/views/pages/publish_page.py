@@ -152,6 +152,13 @@ class PublishPage(QWidget):
         options_header.addWidget(self.options_hint)
         root.addLayout(options_header)
         root.addSpacing(6)
+        path_hint = QLabel(
+            "所有的发布选项有关于文件的，都需要填入的是已经在upload_files中文件的相对路径"
+        )
+        path_hint.setObjectName("publishPathHint")
+        path_hint.setWordWrap(True)
+        root.addWidget(path_hint)
+        root.addSpacing(6)
         self.options_host = PublishOptionsHost()
         self.options_host.bind("", {}, self.publish_options_changed.emit)
         root.addWidget(self.options_host)
@@ -165,6 +172,7 @@ class PublishPage(QWidget):
         error_dot.setStyleSheet("color: #c15a4e; font-size: 8px;")
         self.error_label = QLabel()
         self.error_label.setObjectName("errorText")
+        self.error_label.setTextFormat(Qt.TextFormat.PlainText)
         self.error_label.setWordWrap(True)
         error_layout.addWidget(error_dot)
         error_layout.addWidget(self.error_label, 1)
@@ -212,11 +220,15 @@ class PublishPage(QWidget):
         self.submit_button = QPushButton("提交并上传  ↑")
         self.submit_button.setObjectName("primaryButton")
         self.submit_button.setMinimumWidth(146)
-        self.submit_button.clicked.connect(self.submit_requested.emit)
+        self.submit_button.clicked.connect(self._submit)
         action_row.addLayout(target, 1)
         action_row.addWidget(self.submit_button)
         root.addLayout(action_row)
         root.addStretch(1)
+
+    def _submit(self) -> None:
+        if self.options_host.validate_inputs():
+            self.submit_requested.emit()
 
     def _comment_edited(self) -> None:
         text = self.comment_edit.toPlainText()

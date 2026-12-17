@@ -1,13 +1,20 @@
 from __future__ import annotations
 
-from PySide6.QtCore import QSignalBlocker, Qt, Signal
+from PySide6.QtCore import QPointF, QSignalBlocker, QSize, Qt, Signal
+from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import (
     QComboBox,
     QFrame,
     QGridLayout,
     QHBoxLayout,
     QLabel,
+    QListView,
     QPushButton,
+    QSizePolicy,
+    QStyle,
+    QStyledItemDelegate,
+    QStyleOptionComboBox,
+    QStylePainter,
     QVBoxLayout,
     QWidget,
 )
@@ -18,6 +25,80 @@ from calibration_handoff.models.workflow import (
     metadata_complete,
 )
 from calibration_handoff.views.theme import repolish
+
+
+class _MenuItem(QStyledItemDelegate):
+    """Keep the committed selection visible while browsing other rows."""
+
+    def sizeHint(self, option, index):
+        return QSize(0, max(36, option.fontMetrics.height() + 14))
+
+    def paint(self, painter, option, index):
+        current = index.row() == self.parent().currentIndex()
+        highlighted = option.state & (
+            QStyle.StateFlag.State_Selected | QStyle.StateFlag.State_MouseOver
+        )
+        rect = option.rect.adjusted(2, 1, -2, -1)
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        if current or highlighted:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor("#e1f1ea" if highlighted else "#f0f7f3"))
+            painter.drawRoundedRect(rect, 6, 6)
+        if current and index.row() > 0:
+            painter.setPen(QPen(QColor("#216b5d"), 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            x, y = rect.right() - 17, rect.center().y()
+            painter.drawLine(x - 5, y, x - 2, y + 3)
+            painter.drawLine(x - 2, y + 3, x + 5, y - 4)
+        color = "#175b49" if current or highlighted else "#26342d"
+        painter.setPen(QColor(color if index.row() else "#75827b"))
+        text_rect = rect.adjusted(10, 0, -34, 0)
+        text = option.fontMetrics.elidedText(
+            index.data(), Qt.TextElideMode.ElideMiddle, text_rect.width()
+        )
+        painter.drawText(text_rect, Qt.AlignmentFlag.AlignVCenter, text)
+        painter.restore()
+
+
+class _MetadataCombo(QComboBox):
+    def __init__(self):
+        super().__init__()
+        self.setObjectName("metadataCombo")
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.setMaxVisibleItems(8)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        view = QListView()
+        view.setMouseTracking(True)
+        view.setUniformItemSizes(True)
+        view.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setView(view)
+        view.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.setItemDelegate(_MenuItem(self))
+        self.currentTextChanged.connect(self.setToolTip)
+
+    def showPopup(self):
+        self.view().setCurrentIndex(self.model().index(self.currentIndex(), 0))
+        super().showPopup()
+
+    def paintEvent(self, event):
+        option = QStyleOptionComboBox()
+        self.initStyleOption(option)
+        painter = QStylePainter(self)
+        painter.drawComplexControl(QStyle.ComplexControl.CC_ComboBox, option)
+        text_rect = self.rect().adjusted(14, 0, -42, 0)
+        text = self.fontMetrics().elidedText(
+            self.currentText(), Qt.TextElideMode.ElideMiddle, text_rect.width()
+        )
+        color = "#17221e" if self.currentIndex() > 0 else "#75827b"
+        painter.setPen(QColor(color if self.isEnabled() else "#929b95"))
+        painter.drawText(text_rect, Qt.AlignmentFlag.AlignVCenter, text)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        arrow = "#216b5d" if self.isEnabled() else "#abb5af"
+        painter.setPen(QPen(QColor(arrow), 1.7, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        x, y = self.width() - 21, self.height() / 2
+        direction = -1 if self.view().isVisible() else 1
+        for offset in (-4.5, 4.5):
+            painter.drawLine(QPointF(x + offset, y - 2 * direction), QPointF(x, y + 2 * direction))
 
 
 class MetadataPage(QWidget):
@@ -45,7 +126,7 @@ class MetadataPage(QWidget):
         eyebrow.setObjectName("eyebrow")
         title = QLabel("选择任务信息")
         title.setObjectName("pageTitle")
-        description = QLabel("请按顺序选择。上一项确定后，下一项才会启用。")
+        description = QLabel("依次选择项目、实体和任务，系统将自动识别制作环节。")
         description.setObjectName("pageDescription")
         heading.addWidget(eyebrow)
         heading.addSpacing(5)
@@ -61,31 +142,33 @@ class MetadataPage(QWidget):
         root.addSpacing(25)
 
         grid = QGridLayout()
+        grid.setColumnStretch(0, 1)
+        grid.setColumnStretch(1, 1)
         grid.setHorizontalSpacing(18)
         grid.setVerticalSpacing(20)
         self.project_combo, _ = self._add_combo_field(
             grid,
             0,
             0,
-            "Project *",
+            "项目", "Project",
         )
         self.entity_combo, self.entity_hint = self._add_combo_field(
             grid,
             0,
             1,
-            "Entity *",
+            "实体", "Entity",
         )
         self.task_combo, self.task_hint = self._add_combo_field(
             grid,
             1,
             0,
-            "Task name *",
+            "任务", "Task name",
         )
         self.submit_combo, _ = self._add_combo_field(
             grid,
             1,
             1,
-            "Submit type *",
+            "提交类型", "Submit type",
         )
         root.addLayout(grid)
 
@@ -154,21 +237,27 @@ class MetadataPage(QWidget):
         row: int,
         column: int,
         label_text: str,
+        field_name: str,
     ) -> tuple[QComboBox, QLabel]:
         block = QWidget()
         layout = QVBoxLayout(block)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(6)
-        label = QLabel(label_text)
-        label.setObjectName("fieldLabel")
-        combo = QComboBox()
+        label = QLabel(
+            f'{label_text} &nbsp;<span style="color:#687970; font-weight:400">{field_name}</span>'
+            ' <span style="color:#216b5d">*</span>'
+        )
+        label.setObjectName("metadataLabel")
+        combo = _MetadataCombo()
+        combo.setAccessibleName(label_text)
+        label.setBuddy(combo)
         hint = QLabel()
         hint.setObjectName("fieldHint")
         hint.hide()
         layout.addWidget(label)
         layout.addWidget(combo)
         layout.addWidget(hint)
-        grid.addWidget(block, row, column)
+        grid.addWidget(block, row, column, Qt.AlignmentFlag.AlignTop)
         return combo, hint
 
     @staticmethod
@@ -198,6 +287,7 @@ class MetadataPage(QWidget):
         combo.addItem(placeholder, None)
         for option in options:
             combo.addItem(option.name, option.path)
+            combo.setItemData(combo.count() - 1, option.name, Qt.ItemDataRole.ToolTipRole)
         index = combo.findData(selected_path) if selected_path else 0
         combo.setCurrentIndex(max(index, 0))
         del blocker
@@ -239,16 +329,16 @@ class MetadataPage(QWidget):
         entity_placeholder = (
             "正在读取…"
             if state.entities_status is AsyncStatus.LOADING
-            else "选择 Entity"
+            else "请选择实体" if state.project else "请先选择项目"
         )
         task_placeholder = (
             "正在读取…"
             if state.tasks_status is AsyncStatus.LOADING
-            else "选择 Task name"
+            else "请选择任务" if state.entity else "请先选择实体"
         )
         self._set_options(
             self.project_combo,
-            "选择 Project",
+            "请选择项目",
             state.projects,
             state.project.path if state.project else None,
         )
@@ -267,7 +357,7 @@ class MetadataPage(QWidget):
 
         submit_blocker = QSignalBlocker(self.submit_combo)
         self.submit_combo.clear()
-        self.submit_combo.addItem("选择 Submit type", None)
+        self.submit_combo.addItem("请选择提交类型" if state.task else "请先选择任务", None)
         self.submit_combo.addItem("Daily", SubmitType.DAILY.value)
         self.submit_combo.addItem("Publish", SubmitType.PUBLISH.value)
         submit_index = (

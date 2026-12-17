@@ -3,6 +3,7 @@ from __future__ import annotations
 import ftplib
 import io
 import json
+import logging
 import posixpath
 import re
 import threading
@@ -96,6 +97,7 @@ def _manifest_step(raw: bytes) -> str | None:
     try:
         payload: Any = json.loads(raw.decode("utf-8-sig"))
     except (UnicodeDecodeError, json.JSONDecodeError):
+        logging.debug("Invalid FTP manifest", exc_info=True)
         return None
     if not isinstance(payload, dict):
         return None
@@ -223,7 +225,7 @@ class FtpService:
                 try:
                     ftp.close()
                 except OSError:
-                    pass
+                    logging.exception("FTP close failed after connection error")
                 self._ftp = None
                 self._username = ""
                 raise
@@ -235,6 +237,7 @@ class FtpService:
             secure.connect(form.host.strip(), int(form.port))
             secure.auth()
         except (ftplib.error_perm, ftplib.error_proto):
+            logging.debug("FTP TLS negotiation failed, retrying plain FTP", exc_info=True)
             secure.close()
             return self._connect_plain(form)
 
@@ -267,10 +270,11 @@ class FtpService:
             try:
                 ftp.quit()
             except Exception:
+                logging.debug("FTP quit failed", exc_info=True)
                 try:
                     ftp.close()
                 except OSError:
-                    pass
+                    logging.exception("FTP close failed")
 
     def list_entities(self, project_path: str) -> tuple[RemoteOption, ...]:
         with self._lock:
@@ -292,6 +296,7 @@ class FtpService:
                 try:
                     step = self._read_task_step(option.path)
                 except Exception:
+                    logging.exception("Could not read task step for %s", option.path)
                     step = None
                 tasks.append(
                     TaskOption(
@@ -406,6 +411,7 @@ class FtpService:
         try:
             return _normalize_remote_path(ftp.pwd())
         except Exception:
+            logging.warning("FTP working directory unavailable", exc_info=True)
             return "/"
 
     def _entries(self, remote_path: str) -> dict[str, str]:
@@ -417,6 +423,7 @@ class FtpService:
                 if _safe_segment(name)
             }
         except (ftplib.error_perm, ftplib.error_temp, AttributeError):
+            logging.debug("Using fallback FTP listing for %s", remote_path, exc_info=True)
             return self._fallback_entries(remote_path)
 
     def _fallback_entries(self, remote_path: str) -> dict[str, str]:
@@ -438,7 +445,7 @@ class FtpService:
                 try:
                     ftp.cwd(original)
                 except ftplib.error_perm:
-                    pass
+                    logging.warning("Could not restore FTP directory", exc_info=True)
         return result
 
     def _list_directories(self, parent: str) -> tuple[RemoteOption, ...]:
@@ -468,6 +475,7 @@ class FtpService:
         try:
             ftp.retrbinary(f"RETR {_remote_join(task_path, filename)}", buffer.write)
         except (ftplib.error_perm, ftplib.error_temp):
+            logging.debug("Cannot retrieve manifest in %s", task_path, exc_info=True)
             return None
         return _manifest_step(buffer.getvalue())
 
@@ -478,7 +486,7 @@ class FtpService:
         try:
             original = ftp.pwd()
         except ftplib.all_errors:
-            pass
+            logging.warning("Could not determine FTP working directory", exc_info=True)
 
         current = "/"
         try:
@@ -493,4 +501,4 @@ class FtpService:
             try:
                 ftp.cwd(original)
             except ftplib.all_errors:
-                pass
+                logging.warning("Could not restore FTP directory", exc_info=True)

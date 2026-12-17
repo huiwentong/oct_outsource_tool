@@ -3,13 +3,14 @@ from __future__ import annotations
 from pathlib import Path
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QCloseEvent
+from PySide6.QtGui import QCloseEvent, QShowEvent
 from PySide6.QtWidgets import (
     QFileDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
     QMainWindow,
+    QMessageBox,
     QScrollArea,
     QStackedWidget,
     QVBoxLayout,
@@ -91,6 +92,14 @@ class MainWindow(QMainWindow):
         self.controller.state_changed.connect(self.render_state)
         self.render_state(self.controller.state)
 
+    def showEvent(self, event: QShowEvent) -> None:
+        super().showEvent(event)
+        if not self.testAttribute(Qt.WidgetAttribute.WA_Moved):
+            area = self.screen().availableGeometry()
+            frame = self.frameGeometry()
+            frame.moveCenter(area.center())
+            self.move(max(area.left(), frame.left()), max(area.top(), frame.top()))
+
     def _build_topbar(self) -> QWidget:
         topbar = QWidget()
         topbar.setObjectName("topBar")
@@ -158,6 +167,24 @@ class MainWindow(QMainWindow):
         )
         self.publish_page.back_requested.connect(self.controller.go_to_metadata)
         self.publish_page.submit_requested.connect(self.controller.submit)
+        self.controller.upload_check_failed.connect(self._show_upload_check_error)
+
+    def _show_upload_check_error(self, reason: str) -> None:
+        dialog = QMessageBox(self)
+        dialog.setOption(QMessageBox.Option.DontUseNativeDialog)
+        dialog.setObjectName("uploadCheckDialog")
+        dialog.setWindowTitle("上传前检查未通过")
+        dialog.setIcon(QMessageBox.Icon.Warning)
+        dialog.setTextFormat(Qt.TextFormat.PlainText)
+        dialog.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        dialog.setText(reason)
+        dialog.setStandardButtons(QMessageBox.StandardButton.Ok)
+        confirm = dialog.button(QMessageBox.StandardButton.Ok)
+        confirm.setText("确定")
+        confirm.setObjectName("primaryButton")
+        repolish(confirm)
+        dialog.exec()
+        dialog.deleteLater()
 
     def _pick_assets(self) -> None:
         paths, _ = QFileDialog.getOpenFileNames(

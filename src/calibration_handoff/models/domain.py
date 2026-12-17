@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 
 
@@ -76,3 +76,29 @@ class ManifestContext:
     comment: str
     publish_options: dict[str, object]
     asset_type: str = "asset"
+
+
+@dataclass(slots=True)
+class TexOption:
+    ma_file: str = ""
+    src_tex_files: list[str] = field(default_factory=list)
+    turntable_frame_step: int = 4
+
+@dataclass(slots=True)
+class FurOption:
+    ma_file: str = ''
+
+@dataclass(slots=True)
+class RigOption:
+    ma_file: str = ''
+    submit_picker_files: list[str] = field(default_factory=list)
+
+@dataclass(slots=True)
+class LayOption:
+    ma_file: str = ''
+
+@dataclass(slots=True)
+class ModOption:
+    ma_file: str = ''
+    zb_file: str = ''
+    extra_files: list[str] = field(default_factory=list)

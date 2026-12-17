@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import faulthandler
 import logging
 import os
 import sys
+import tempfile
+import threading
 import traceback
 from pathlib import Path
 
@@ -25,42 +28,67 @@ def _prepare_frozen_qt_runtime() -> None:
         os.environ["PATH"] = f"{directory}{os.pathsep}{current_path}"
 
 
-_prepare_frozen_qt_runtime()
-
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QIcon
-from PySide6.QtWidgets import QApplication, QMessageBox
-
-from calibration_handoff.views.main_window import MainWindow
-from calibration_handoff.views.theme import STYLESHEET
-
-
 def _resource_path(*parts: str) -> Path:
     return Path(__file__).resolve().parent.joinpath("resources", *parts)
 
 
+class _Tee:
+    def __init__(self, console, stream):
+        self.console = console
+        self.stream = stream
+
+    def write(self, text: str) -> int:
+        self.stream.write(text)
+        self.stream.flush()
+        return self.console.write(text)
+
+    def flush(self) -> None:
+        self.stream.flush()
+        self.console.flush()
+
+    def __getattr__(self, name):
+        return getattr(self.console, name)
+
+
 def _configure_logging() -> Path:
-    local_app_data = Path(
-        os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local")
-    )
-    log_directory = local_app_data / "CalibrationHandoff"
-    log_directory.mkdir(parents=True, exist_ok=True)
+    if getattr(sys, "frozen", False):
+        log_directory = Path(sys.executable).resolve().parent
+    else:
+        log_directory = Path(__file__).resolve().parents[2]
     log_path = log_directory / "app.log"
+    try:
+        stream = log_path.open("a", encoding="utf-8", errors="backslashreplace", buffering=1)
+    except OSError:
+        log_path = Path(tempfile.gettempdir()) / "CalibrationHandoff" / "app.log"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        stream = log_path.open("a", encoding="utf-8", errors="backslashreplace", buffering=1)
+
+    # PyInstaller windowed builds have no console streams.
+    sys.stdout = _Tee(sys.stdout, stream) if sys.stdout is not None else stream
+    sys.stderr = _Tee(sys.stderr, stream) if sys.stderr is not None else stream
     logging.basicConfig(
-        filename=log_path,
-        level=logging.INFO,
-        format="%(asctime)s %(levelname)s %(message)s",
-        encoding="utf-8",
+        stream=stream,
+        level=logging.DEBUG,
+        format="%(asctime)s %(levelname)s [%(threadName)s] %(name)s %(filename)s:%(lineno)d %(message)s",
+        force=True,
     )
+    faulthandler.enable(file=stream)
+    logging.info("Application started (pid=%s, log=%s)", os.getpid(), log_path)
+    if log_path.parent != log_directory:
+        logging.warning("Cannot write app.log in %s", log_directory)
     return log_path
 
 
 def _install_exception_hook(log_path: Path) -> None:
+    from PySide6.QtWidgets import QApplication, QMessageBox
+
     def handle_exception(exc_type, exc_value, exc_traceback) -> None:
         logging.error(
             "Unhandled exception",
             exc_info=(exc_type, exc_value, exc_traceback),
         )
+        if threading.current_thread() is not threading.main_thread() or not QApplication.instance():
+            return
         details = "".join(traceback.format_exception(exc_type, exc_value, exc_traceback))
         message = QMessageBox()
         message.setIcon(QMessageBox.Icon.Critical)
@@ -74,10 +102,48 @@ def _install_exception_hook(log_path: Path) -> None:
 
 
 def main() -> int:
+    log_path = _configure_logging()
+
+    def thread_error(args):
+        logging.error(
+            "Unhandled thread exception",
+            exc_info=(args.exc_type, args.exc_value, args.exc_traceback),
+        )
+
+    threading.excepthook = thread_error
+    try:
+        return _run_application(log_path)
+    except Exception:
+        logging.exception("Application failed")
+        return 1
+
+
+def _run_application(log_path: Path) -> int:
+    _prepare_frozen_qt_runtime()
+    from PySide6.QtCore import Qt, QtMsgType, qInstallMessageHandler
+
+    levels = {
+        QtMsgType.QtDebugMsg: logging.DEBUG,
+        QtMsgType.QtInfoMsg: logging.INFO,
+        QtMsgType.QtWarningMsg: logging.WARNING,
+        QtMsgType.QtCriticalMsg: logging.ERROR,
+        QtMsgType.QtFatalMsg: logging.CRITICAL,
+    }
+
+    def qt_message(kind, context, message):
+        logging.getLogger("Qt").log(levels.get(kind, logging.INFO), "%s: %s", context.category, message)
+
+    qInstallMessageHandler(qt_message)
+    from PySide6.QtGui import QIcon
+    from PySide6.QtWidgets import QApplication
+    from calibration_handoff.views.main_window import MainWindow
+    from calibration_handoff.views.theme import STYLESHEET
+
     QApplication.setHighDpiScaleFactorRoundingPolicy(
         Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
     )
     app = QApplication(sys.argv)
+    _install_exception_hook(log_path)
     app.setApplicationName("Calibration Handoff")
     app.setOrganizationName("Calibration Tools")
     app.setStyle("Fusion")
@@ -87,13 +153,11 @@ def main() -> int:
     if icon_path.exists():
         app.setWindowIcon(QIcon(str(icon_path)))
 
-    log_path = _configure_logging()
-    _install_exception_hook(log_path)
-    logging.info("Application started")
-
     window = MainWindow()
     window.show()
-    return app.exec()
+    exit_code = app.exec()
+    logging.info("Application exited (code=%s)", exit_code)
+    return exit_code
 
 
 if __name__ == "__main__":

@@ -17,6 +17,7 @@ from calibration_handoff.models.domain import (
     SelectedEntry,
     SubmitType,
     TaskOption,
+    UploadResult,
 )
 from calibration_handoff.models.workflow import (
     WorkflowState,
@@ -25,6 +26,7 @@ from calibration_handoff.models.workflow import (
     validate_content,
     validate_metadata,
 )
+from calibration_handoff.services import upload_check
 from calibration_handoff.services.catalog_api import CatalogApiService
 from calibration_handoff.services.ftp_service import FtpService
 from calibration_handoff.services.settings_store import SavedSettings, SettingsStore
@@ -44,11 +46,15 @@ class AsyncWorker(QRunnable):
 
     @Slot()
     def run(self) -> None:
+        task = getattr(self.function, "__qualname__", type(self.function).__name__)
+        logging.debug("Starting %s", task)
         try:
             result = self.function()
         except Exception as exc:
+            logging.exception("Background task failed: %s", task)
             self.signals.failed.emit(str(exc) or exc.__class__.__name__)
         else:
+            logging.debug("Completed %s", task)
             self.signals.succeeded.emit(result)
         finally:
             self.signals.completed.emit()
@@ -65,6 +71,7 @@ def _merge_entries(
 
 class WorkflowController(QObject):
     state_changed = Signal(object)
+    upload_check_failed = Signal(str)
 
     def __init__(
         self,
@@ -76,7 +83,7 @@ class WorkflowController(QObject):
         self._ftp = ftp_service or FtpService()
         self._catalog = catalog_api or CatalogApiService()
         self._settings = settings_store or SettingsStore()
-        self._saved = self._settings.load()
+        self._saved = self._settings.load(reset_publish_options=True)
         self._state = WorkflowState(
             connection_form=self._saved.connection_form,
             comment=self._saved.comment,
@@ -427,6 +434,7 @@ class WorkflowController(QObject):
         try:
             dictionary = build_submission_dictionary(self._state)
         except ValueError as exc:
+            logging.exception("Could not build submission")
             self._state.submission_status = AsyncStatus.ERROR
             self._state.submission_error = str(exc)
             self._publish()
@@ -442,20 +450,18 @@ class WorkflowController(QObject):
         upload_files = copy.copy(self._state.upload_files)
         previews = copy.copy(self._state.previews)
 
-        def uploaded(result: Any) -> None:
-            self._state.submission_status = AsyncStatus.SUCCESS
-            self._state.result_directory = result.remote_directory
-            self._state.uploaded_file_count = len(result.files)
-            self._publish()
-            self._save_settings()
+        def check_and_upload() -> UploadResult | str:
+            try:
+                problem = upload_check.check_before_upload(copy.deepcopy(dictionary))
+                if problem is not None and not isinstance(problem, str):
+                    raise TypeError("check_before_upload must return str or None")
+            except Exception:
+                logging.exception("Upload pre-check crashed")
+                return "上传前检查程序发生异常，已中止上传。请查看 app.log 中的错误堆栈。"
+            if problem:
+                return problem
 
-        def failed(message: str) -> None:
-            self._state.submission_status = AsyncStatus.ERROR
-            self._state.submission_error = message
-            self._publish()
-
-        self._run(
-            lambda: self._ftp.upload(
+            return self._ftp.upload(
                 dictionary["ftp"]["username"],
                 dictionary["entity"],
                 dictionary["step"],
@@ -469,10 +475,25 @@ class WorkflowController(QObject):
                     comment=dictionary["comment"],
                     publish_options=dict(dictionary["publish_options"]),
                 ),
-            ),
-            uploaded,
-            failed,
-        )
+            )
+
+        def failed(message: str) -> None:
+            self._state.submission_status = AsyncStatus.ERROR
+            self._state.submission_error = message
+            self._publish()
+
+        def finished(result: UploadResult | str) -> None:
+            if isinstance(result, str):
+                failed(result)
+                self.upload_check_failed.emit(result)
+                return
+            self._state.submission_status = AsyncStatus.SUCCESS
+            self._state.result_directory = result.remote_directory
+            self._state.uploaded_file_count = len(result.files)
+            self._publish()
+            self._save_settings()
+
+        self._run(check_and_upload, finished, failed)
 
     def reset_session(self) -> None:
         self._entity_generation += 1
@@ -531,7 +552,7 @@ class WorkflowController(QObject):
         )
         try:
             self._settings.save(saved)
-        except OSError as exc:
-            logging.warning("Could not save settings to %s: %s", self._settings.path, exc)
+        except OSError:
+            logging.exception("Could not save settings to %s", self._settings.path)
             return
         self._saved = saved

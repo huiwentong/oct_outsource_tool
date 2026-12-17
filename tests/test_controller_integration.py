@@ -4,6 +4,9 @@ import os
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
+
+import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -25,6 +28,7 @@ from calibration_handoff.models.domain import (
     UploadResult,
 )
 from calibration_handoff.services.settings_store import SavedSettings, SettingsStore
+from calibration_handoff.services import upload_check
 
 
 class FakeFtpService:
@@ -112,7 +116,8 @@ def _wait_for(
     assert predicate(), "workflow did not reach expected state"
 
 
-def test_controller_wires_the_entire_workflow(tmp_path: Path) -> None:
+@pytest.mark.parametrize("passed", [None, ""])
+def test_controller_wires_the_entire_workflow(tmp_path: Path, caplog, passed) -> None:
     app = QApplication.instance() or QApplication([])
     service = FakeFtpService()
     settings_store = SettingsStore(tmp_path / "calibration_handoff.ini")
@@ -135,6 +140,9 @@ def test_controller_wires_the_entire_workflow(tmp_path: Path) -> None:
     controller = WorkflowController(service, FakeCatalogApi(), settings_store)
     assert controller.state.connection_form.host == "ftp.example.com"
     assert controller.state.comment == "Saved comment"
+    assert controller.state.publish_options == {}
+    assert settings_store.load().publish_options == {}
+    assert "publish_options_json = {}" in settings_store.path.read_text(encoding="utf-8")
 
     _wait_for(
         controller,
@@ -159,11 +167,34 @@ def test_controller_wires_the_entire_workflow(tmp_path: Path) -> None:
     controller.add_previews(
         (SelectedEntry("C:/preview.mp4", "preview.mp4", SelectedEntryKind.FILE),)
     )
-    _wait_for(
-        controller,
-        lambda: controller.state.submission_status is AsyncStatus.SUCCESS,
-        controller.submit,
-    )
+    warnings = []
+    controller.upload_check_failed.connect(warnings.append)
+    reason = "文件名不符合要求\n<asset.txt>"
+    with patch.object(
+        upload_check, "check_before_upload",
+        side_effect=[reason, RuntimeError("broken check"), passed],
+    ) as check:
+        for count in (1, 2):
+            _wait_for(
+                controller,
+                lambda: controller.state.submission_status is AsyncStatus.ERROR,
+                controller.submit,
+            )
+            app.processEvents()
+            assert len(warnings) == count
+            assert controller.state.submission_error == warnings[-1]
+            assert service.upload_arguments is None
+        assert warnings[0] == reason
+        assert "app.log" in warnings[1]
+        assert "Traceback" in caplog.text
+        assert "RuntimeError: broken check" in caplog.text
+        assert check.call_args.args[0]["upload_files"] == ["C:/asset.txt"]
+        _wait_for(
+            controller,
+            lambda: controller.state.submission_status is AsyncStatus.SUCCESS,
+            controller.submit,
+        )
+        assert len(warnings) == 2
 
     assert controller.last_submission_dictionary is not None
     assert controller.last_submission_dictionary["step"] == "lighting"

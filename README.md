@@ -82,6 +82,12 @@ powershell -ExecutionPolicy Bypass -File .\scripts\build-exe.ps1
 
 输出文件为 `dist\CalibrationHandoff.exe`。这是 PyInstaller one-file/windowed 构建，不显示控制台窗口。
 
+## 诊断日志
+
+打包后，程序在 exe 同级目录追加写入 `app.log`。源码运行时，日志位于项目根目录。如果该目录不可写，日志会保存到 `%TEMP%\CalibrationHandoff\app.log`。
+
+日志使用 UTF-8，包含启动和退出记录、`print`、标准错误、DEBUG 及以上级别的日志、Qt 消息和异常堆栈。排查时可从最近一条 `Application started` 开始查看。转发日志前请检查是否包含敏感信息。日志不会自动清空，关闭程序后可按需归档或删除。
+
 ## 目录结构
 
 ```text

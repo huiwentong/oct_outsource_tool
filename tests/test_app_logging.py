@@ -3,6 +3,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from calibration_handoff import __version__
+
 
 def test_windowed_logging(tmp_path: Path) -> None:
     # Isolate process-wide streams, exception hooks and the Qt event loop.
@@ -45,6 +47,9 @@ sys.exit(app.main())
                QT_QPA_PLATFORM="offscreen")
     subprocess.run([sys.executable, "-c", program], cwd=tmp_path, env=env, check=True, timeout=30)
     log = path.read_text(encoding="utf-8")
+    for message in ("Application started", "中文调试", "stderr output", "debug output",
+                    "qt warning", "Unhandled thread exception", "Application exited"):
+        assert any(f"[v{__version__}]" in line and message in line for line in log.splitlines())
     for expected in (
         "previous session", "中文调试", "stderr output", "debug output", "qt warning",
         "RuntimeError: thread failure", "ZeroDivisionError", "Traceback", "Application exited",

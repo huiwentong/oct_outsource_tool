@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from calibration_handoff import __version__
 from calibration_handoff.controllers.workflow_controller import WorkflowController
 from calibration_handoff.models.domain import (
     AsyncStatus,
@@ -40,7 +41,7 @@ class MainWindow(QMainWindow):
         self.controller = controller or WorkflowController()
         self._state = self.controller.state
 
-        self.setWindowTitle("Calibration Handoff")
+        self.setWindowTitle(f"Calibration Handoff v{__version__}")
         self.setMinimumSize(900, 700)
         self.resize(1120, 840)
 

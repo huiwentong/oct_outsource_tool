@@ -82,7 +82,7 @@ uv sync
 powershell -ExecutionPolicy Bypass -File .\scripts\build-exe.ps1
 ```
 
-输出文件为 `dist\CalibrationHandoff.exe`。这是 PyInstaller one-file/windowed 构建，不显示控制台窗口。
+输出文件为 `dist\CalibrationHandoff-v<版本号>.exe`，采用单文件无控制台模式。版本统一读取 `src/calibration_handoff/__init__.py` 中的 `__version__`，同步显示在窗口标题、Windows 文件属性和运行日志中。发布流程见 [agent.md](agent.md)。
 
 ## 诊断日志
 

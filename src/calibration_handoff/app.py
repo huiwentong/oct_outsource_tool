@@ -9,6 +9,8 @@ import threading
 import traceback
 from pathlib import Path
 
+from calibration_handoff import __version__
+
 _QT_DLL_DIRECTORIES: list[object] = []
 
 
@@ -36,18 +38,27 @@ class _Tee:
     def __init__(self, console, stream):
         self.console = console
         self.stream = stream
+        self.line_start = True
+        self.lock = threading.RLock()
 
     def write(self, text: str) -> int:
-        self.stream.write(text)
-        self.stream.flush()
-        return self.console.write(text)
+        with self.lock:
+            for line in text.splitlines(keepends=True):
+                prefix = f"[v{__version__}] " if self.line_start else ""
+                self.stream.write(prefix + line)
+                self.line_start = line.endswith(("\n", "\r"))
+            self.stream.flush()
+            if self.console is not None:
+                self.console.write(text)
+        return len(text)
 
     def flush(self) -> None:
         self.stream.flush()
-        self.console.flush()
+        if self.console is not None:
+            self.console.flush()
 
     def __getattr__(self, name):
-        return getattr(self.console, name)
+        return getattr(self.console if self.console is not None else self.stream, name)
 
 
 def _configure_logging() -> Path:
@@ -64,12 +75,12 @@ def _configure_logging() -> Path:
         stream = log_path.open("a", encoding="utf-8", errors="backslashreplace", buffering=1)
 
     # PyInstaller windowed builds have no console streams.
-    sys.stdout = _Tee(sys.stdout, stream) if sys.stdout is not None else stream
-    sys.stderr = _Tee(sys.stderr, stream) if sys.stderr is not None else stream
+    sys.stdout = _Tee(sys.stdout, stream)
+    sys.stderr = _Tee(sys.stderr, stream)
     logging.basicConfig(
         stream=stream,
         level=logging.DEBUG,
-        format="%(asctime)s %(levelname)s [%(threadName)s] %(name)s %(filename)s:%(lineno)d %(message)s",
+        format=f"%(asctime)s [v{__version__}] %(levelname)s [%(threadName)s] %(name)s %(filename)s:%(lineno)d %(message)s",
         force=True,
     )
     faulthandler.enable(file=stream)
@@ -145,6 +156,7 @@ def _run_application(log_path: Path) -> int:
     app = QApplication(sys.argv)
     _install_exception_hook(log_path)
     app.setApplicationName("Calibration Handoff")
+    app.setApplicationVersion(__version__)
     app.setOrganizationName("Calibration Tools")
     app.setStyle("Fusion")
     app.setStyleSheet(STYLESHEET)
